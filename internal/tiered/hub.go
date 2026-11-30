@@ -518,7 +518,7 @@ func (t *hubTransport) roundTripActive(req *http.Request, r *Router) (*http.Resp
 
 	var starterTmpl *StarterTemplate
 	if scCfg != nil && scCfg.Enabled && dataClassFromContext(req.Context()) != "confidential" {
-		starterTmpl = extractStarterTemplate(body, req.Header.Get("User-Agent"), scCfg.MinTokens, scCfg.MaxTokens)
+		starterTmpl = extractStarterTemplateWithOptions(body, req.Header.Get("User-Agent"), scCfg.MinTokens, scCfg.MaxTokens, scCfg.CanonicalizeTools)
 		if starterTmpl != nil {
 			starterTmpl.OriginTarget = t.plan.target
 		}
@@ -805,7 +805,7 @@ func (t *hubTransport) roundTripShadow(req *http.Request, r *Router) (*http.Resp
 	}
 	var starterTmpl *StarterTemplate
 	if scCfg != nil && scCfg.Enabled && dataClassFromContext(req.Context()) != "confidential" {
-		starterTmpl = extractStarterTemplate(workBody, req.Header.Get("User-Agent"), scCfg.MinTokens, scCfg.MaxTokens)
+		starterTmpl = extractStarterTemplateWithOptions(workBody, req.Header.Get("User-Agent"), scCfg.MinTokens, scCfg.MaxTokens, scCfg.CanonicalizeTools)
 		if starterTmpl != nil {
 			starterTmpl.OriginTarget = t.plan.target
 		}

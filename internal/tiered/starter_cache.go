@@ -85,30 +85,31 @@ func applyStarterDefaults(c *StarterCacheConfig, defaultPersist string) {
 
 // StarterEntry represents one tracked system+tools starter prefix family.
 type StarterEntry struct {
-	Hash           string                     `json:"hash"`
-	OriginTarget   string                     `json:"origin_target,omitempty"`
-	Model          string                     `json:"model"`
-	ClientHint     string                     `json:"client_hint,omitempty"`
-	Label          string                     `json:"label,omitempty"`
-	SystemMsgs     []json.RawMessage          `json:"system_msgs,omitempty"`
-	Tools          json.RawMessage            `json:"tools,omitempty"`
-	ToolsCount     int                        `json:"tools_count"`
-	ExtraOpts      map[string]json.RawMessage `json:"extra_opts,omitempty"`
-	EstTokens      int                        `json:"est_tokens"`
-	Hits           int64                      `json:"hits"`
-	Pinned         bool                       `json:"pinned"`
-	LCPShrunk      bool                       `json:"lcp_shrunk"`
-	FirstSeen      time.Time                  `json:"first_seen"`
-	LastSeen       time.Time                  `json:"last_seen"`
-	LastUsed       time.Time                  `json:"last_used"`
-	LastWarmed     time.Time                  `json:"last_warmed,omitempty"`
-	LastWarmTarget string                     `json:"last_warm_target,omitempty"`
-	LastWarmPrompt int                        `json:"last_warm_prompt,omitempty"`
-	LastWarmCached int                        `json:"last_warm_cached,omitempty"`
-	LastWarmMs      int64     `json:"last_warm_ms,omitempty"`
-	LastWarmErr     string    `json:"last_warm_err,omitempty"`
-	NeedsWarm       bool      `json:"-"`
-	LastWarmAttempt time.Time `json:"-"`
+	Hash              string                     `json:"hash"`
+	OriginTarget      string                     `json:"origin_target,omitempty"`
+	Model             string                     `json:"model"`
+	ClientHint        string                     `json:"client_hint,omitempty"`
+	Label             string                     `json:"label,omitempty"`
+	SystemMsgs        []json.RawMessage          `json:"system_msgs,omitempty"`
+	Tools             json.RawMessage            `json:"tools,omitempty"`
+	ToolsCount        int                        `json:"tools_count"`
+	ExtraOpts         map[string]json.RawMessage `json:"extra_opts,omitempty"`
+	EstTokens         int                        `json:"est_tokens"`
+	Hits              int64                      `json:"hits"`
+	Pinned            bool                       `json:"pinned"`
+	LCPShrunk         bool                       `json:"lcp_shrunk"`
+	FirstSeen         time.Time                  `json:"first_seen"`
+	LastSeen          time.Time                  `json:"last_seen"`
+	LastUsed          time.Time                  `json:"last_used"`
+	LastWarmed        time.Time                  `json:"last_warmed,omitempty"`
+	LastWarmTarget    string                     `json:"last_warm_target,omitempty"`
+	LastWarmPrompt    int                        `json:"last_warm_prompt,omitempty"`
+	LastWarmCached    int                        `json:"last_warm_cached,omitempty"`
+	LastWarmMs        int64                      `json:"last_warm_ms,omitempty"`
+	LastWarmErr       string                     `json:"last_warm_err,omitempty"`
+	NeedsWarm         bool                       `json:"-"`
+	LastWarmAttempt   time.Time                  `json:"-"`
+	PendingWarmTarget string                     `json:"-"`
 }
 
 // StarterView is a redacted view of a StarterEntry for admin APIs (omits full prompt text).
@@ -361,9 +362,10 @@ func canonicalJSONBytes(raw []byte) []byte {
 	return out
 }
 
-// canonicalToolsBytes sorts a JSON tools array by tool sort key and canonicalizes
-// every tool object so key ordering or whitespace differences hash identically.
-func canonicalToolsBytes(raw json.RawMessage) []byte {
+// canonicalToolsBytes canonicalizes a JSON tools array. When sortTools is true,
+// array elements are stably sorted by tool sort key; when false, the original
+// element order is preserved because requests are forwarded unmodified.
+func canonicalToolsBytes(raw json.RawMessage, sortTools bool) []byte {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return nil
@@ -385,7 +387,7 @@ func canonicalToolsBytes(raw json.RawMessage) []byte {
 					raw: json.RawMessage(canonicalJSONBytes(t)),
 				}
 			}
-			if len(items) > 1 {
+			if sortTools && len(items) > 1 {
 				sort.SliceStable(items, func(i, j int) bool { return items[i].key < items[j].key })
 			}
 			sorted := make([]json.RawMessage, len(items))
@@ -400,7 +402,7 @@ func canonicalToolsBytes(raw json.RawMessage) []byte {
 	return canonicalJSONBytes(trimmed)
 }
 
-func starterCompatKey(origin, model string, extraOpts map[string]json.RawMessage, tools json.RawMessage) string {
+func starterCompatKey(origin, model string, extraOpts map[string]json.RawMessage, tools json.RawMessage, sortTools bool) string {
 	h := sha256.New()
 	h.Write([]byte("compat-v1|"))
 	h.Write([]byte(normalizeOriginTarget(origin)))
@@ -416,7 +418,7 @@ func starterCompatKey(origin, model string, extraOpts map[string]json.RawMessage
 		h.Write([]byte(";"))
 	}
 	h.Write([]byte("|tools="))
-	if ct := canonicalToolsBytes(tools); len(ct) > 0 {
+	if ct := canonicalToolsBytes(tools, sortTools); len(ct) > 0 {
 		th := sha256.Sum256(ct)
 		h.Write(th[:])
 	}
@@ -424,6 +426,10 @@ func starterCompatKey(origin, model string, extraOpts map[string]json.RawMessage
 }
 
 func extractStarterTemplate(body []byte, userAgent string, minTokens, maxTokens int) *StarterTemplate {
+	return extractStarterTemplateWithOptions(body, userAgent, minTokens, maxTokens, true)
+}
+
+func extractStarterTemplateWithOptions(body []byte, userAgent string, minTokens, maxTokens int, canonicalizeTools bool) *StarterTemplate {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(body, &top); err != nil {
 		return nil
@@ -517,7 +523,7 @@ func extractStarterTemplate(body []byte, userAgent string, minTokens, maxTokens 
 		h.Write([]byte(";"))
 	}
 	h.Write([]byte("|tools="))
-	if ct := canonicalToolsBytes(toolsRaw); len(ct) > 0 {
+	if ct := canonicalToolsBytes(toolsRaw, canonicalizeTools); len(ct) > 0 {
 		th := sha256.Sum256(ct)
 		h.Write(th[:])
 	}
@@ -784,7 +790,7 @@ func systemMsgsNormalizedEqual(a, b []json.RawMessage) bool {
 }
 
 func (sc *StarterCache) entryCompatKey(e *StarterEntry) string {
-	return starterCompatKey(e.OriginTarget, e.Model, e.ExtraOpts, e.Tools)
+	return starterCompatKey(e.OriginTarget, e.Model, e.ExtraOpts, e.Tools, sc.cfg.CanonicalizeTools)
 }
 
 func (sc *StarterCache) mergeEntryIntoLocked(dst, src *StarterEntry, mergedMsgs []json.RawMessage, didShrink bool) {
@@ -872,6 +878,9 @@ func (sc *StarterCache) dedupeLocked() int {
 					absorbed = true
 					break
 				}
+				if cand.Pinned {
+					continue
+				}
 				shrunk, didShrink, ok := shrinkSystemMessages(rep.SystemMsgs, cand.SystemMsgs)
 				if !ok {
 					continue
@@ -901,7 +910,7 @@ func (sc *StarterCache) dedupeLocked() int {
 }
 
 func (sc *StarterCache) findCompatMatchLocked(tmpl *StarterTemplate, origin string) (*StarterEntry, []json.RawMessage, bool, bool) {
-	compat := starterCompatKey(origin, tmpl.Model, tmpl.ExtraOpts, tmpl.Tools)
+	compat := starterCompatKey(origin, tmpl.Model, tmpl.ExtraOpts, tmpl.Tools, sc.cfg.CanonicalizeTools)
 	var cands []*StarterEntry
 	for _, e := range sc.entries {
 		if sc.entryCompatKey(e) == compat {
@@ -1311,6 +1320,9 @@ func (sc *StarterCache) OnBackendRecovered(backendID string) {
 		if e.LastWarmTarget == backendID || e.LastWarmed.IsZero() {
 			e.NeedsWarm = true
 			e.LastWarmAttempt = time.Time{}
+			if e.LastWarmTarget == backendID {
+				e.PendingWarmTarget = backendID
+			}
 			marked++
 		}
 	}
@@ -1360,6 +1372,26 @@ func (sc *StarterCache) selectIdleBackendForWarm(estTokens int) *BackendState {
 		}
 	}
 	return nil
+}
+
+// selectIdleBackendForEntry selects an idle backend for entry, preferring
+// PendingWarmTarget when set (e.g. after that backend recovered from an outage).
+// Returns (backend, deferEntry) where deferEntry is true if the pending target
+// exists and is healthy/capable but currently busy, so the caller skips this
+// entry for now without falling back to a different backend.
+func (sc *StarterCache) selectIdleBackendForEntry(entry *StarterEntry, force bool) (*BackendState, bool) {
+	if !force && entry.PendingWarmTarget != "" {
+		if target := sc.router.backendByID(entry.PendingWarmTarget); target != nil {
+			bCfg := target.config()
+			if target.healthy.Load() && entry.EstTokens+64 <= bCfg.MaxSafeInput {
+				if target.activeReqs.Load() == 0 && target.activeHeavy.Load() == 0 {
+					return target, false
+				}
+				return nil, true
+			}
+		}
+	}
+	return sc.selectIdleBackendForWarm(entry.EstTokens), false
 }
 
 type WarmResult struct {
@@ -1442,7 +1474,10 @@ func (sc *StarterCache) WarmDue(force bool, onlyHash string) []WarmResult {
 		if idx > 0 {
 			time.Sleep(500 * time.Millisecond)
 		}
-		backend := sc.selectIdleBackendForWarm(entry.EstTokens)
+		backend, deferEntry := sc.selectIdleBackendForEntry(entry, force)
+		if deferEntry {
+			continue
+		}
 		if backend == nil {
 			if force {
 				results = append(results, WarmResult{Hash: entry.Hash, Error: "no idle backend available"})
@@ -1560,6 +1595,7 @@ func (sc *StarterCache) warmOne(entry *StarterEntry, backend *BackendState) Warm
 		cur.LastWarmed = now
 		cur.LastWarmAttempt = now
 		cur.NeedsWarm = false
+		cur.PendingWarmTarget = ""
 		cur.LastWarmTarget = bCfg.ID
 		cur.LastWarmPrompt = promptToks
 		cur.LastWarmCached = cachedToks
