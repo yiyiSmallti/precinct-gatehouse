@@ -434,6 +434,37 @@ func starterCompatKey(origin, model string, extraOpts map[string]json.RawMessage
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
+func computeStarterFamilyHash(model string, extraOpts map[string]json.RawMessage, toolsRaw json.RawMessage, sysMsgs []json.RawMessage, canonicalizeTools bool) string {
+	h := sha256.New()
+	h.Write([]byte("v1|"))
+	h.Write([]byte(strings.TrimSpace(model)))
+	h.Write([]byte("|"))
+	for _, k := range prefixOptionKeys {
+		h.Write([]byte(k))
+		h.Write([]byte("="))
+		if v, ok := extraOpts[k]; ok {
+			h.Write(canonicalJSONBytes(v))
+		}
+		h.Write([]byte(";"))
+	}
+	h.Write([]byte("|tools="))
+	if ct := canonicalToolsBytes(toolsRaw, canonicalizeTools); len(ct) > 0 {
+		th := sha256.Sum256(ct)
+		h.Write(th[:])
+	}
+	h.Write([]byte("|head="))
+	if len(sysMsgs) > 0 {
+		headText := extractMessagePlainText(sysMsgs[0])
+		if len(headText) > starterHeadSigBytes {
+			headText = truncateUTF8(headText, starterHeadSigBytes)
+		}
+		h.Write([]byte(headText))
+	} else {
+		h.Write([]byte("<no-sys>"))
+	}
+	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
 func extractStarterTemplate(body []byte, userAgent string, minTokens, maxTokens int) *StarterTemplate {
 	return extractStarterTemplateWithOptions(body, userAgent, minTokens, maxTokens, true)
 }
@@ -519,34 +550,7 @@ func extractStarterTemplateWithOptions(body []byte, userAgent string, minTokens,
 		}
 	}
 
-	h := sha256.New()
-	h.Write([]byte("v1|"))
-	h.Write([]byte(model))
-	h.Write([]byte("|"))
-	for _, k := range prefixOptionKeys {
-		h.Write([]byte(k))
-		h.Write([]byte("="))
-		if v, ok := extraOpts[k]; ok {
-			h.Write(canonicalJSONBytes(v))
-		}
-		h.Write([]byte(";"))
-	}
-	h.Write([]byte("|tools="))
-	if ct := canonicalToolsBytes(toolsRaw, canonicalizeTools); len(ct) > 0 {
-		th := sha256.Sum256(ct)
-		h.Write(th[:])
-	}
-	h.Write([]byte("|head="))
-	if len(sysMsgs) > 0 {
-		headText := extractMessagePlainText(sysMsgs[0])
-		if len(headText) > starterHeadSigBytes {
-			headText = truncateUTF8(headText, starterHeadSigBytes)
-		}
-		h.Write([]byte(headText))
-	} else {
-		h.Write([]byte("<no-sys>"))
-	}
-	familyHash := hex.EncodeToString(h.Sum(nil)[:16])
+	familyHash := computeStarterFamilyHash(model, extraOpts, toolsRaw, sysMsgs, canonicalizeTools)
 
 	return &StarterTemplate{
 		FamilyHash: familyHash,
@@ -840,8 +844,14 @@ func (sc *StarterCache) normalizeStoredToolsLocked() int {
 		return 0
 	}
 	updated := 0
-	for _, e := range sc.entries {
-		if len(e.Tools) == 0 {
+	keys := make([]string, 0, len(sc.entries))
+	for k := range sc.entries {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		e, ok := sc.entries[k]
+		if !ok || len(e.Tools) == 0 {
 			continue
 		}
 		if sorted, changed := sortToolsArray(e.Tools); changed {
@@ -849,6 +859,32 @@ func (sc *StarterCache) normalizeStoredToolsLocked() int {
 			e.LastWarmed = time.Time{}
 			e.NeedsWarm = true
 			e.LastWarmAttempt = time.Time{}
+			newHash := computeStarterFamilyHash(e.Model, e.ExtraOpts, e.Tools, e.SystemMsgs, true)
+			if newHash != "" && newHash != e.Hash {
+				delete(sc.entries, k)
+				if existing, dup := sc.entries[newHash]; dup {
+					if systemMsgsNormalizedEqual(existing.SystemMsgs, e.SystemMsgs) {
+						sc.mergeEntryIntoLocked(existing, e, existing.SystemMsgs, false)
+						sc.totalDeduped.Add(1)
+					} else if !e.Pinned {
+						if shrunk, didShrink, okShrink := shrinkSystemMessages(existing.SystemMsgs, e.SystemMsgs); okShrink && (!didShrink || !existing.Pinned) && (!didShrink || estimateStarterTokens(shrunk, existing.Tools) >= sc.cfg.MinTokens) {
+							sc.mergeEntryIntoLocked(existing, e, shrunk, didShrink)
+							sc.totalDeduped.Add(1)
+						} else {
+							altHash := newHash + "-" + k[:min(8, len(k))]
+							e.Hash = altHash
+							sc.entries[altHash] = e
+						}
+					} else {
+						altHash := newHash + "-" + k[:min(8, len(k))]
+						e.Hash = altHash
+						sc.entries[altHash] = e
+					}
+				} else {
+					e.Hash = newHash
+					sc.entries[newHash] = e
+				}
+			}
 			sc.dirty = true
 			updated++
 		}
@@ -1034,7 +1070,8 @@ func (sc *StarterCache) Observe(tmpl *StarterTemplate) {
 	shouldTriggerWarm := false
 
 	sc.mu.Lock()
-	if existing, ok := sc.entries[tmpl.FamilyHash]; ok {
+	tmplCompat := starterCompatKey(origin, tmpl.Model, tmpl.ExtraOpts, tmpl.Tools, cfg.CanonicalizeTools)
+	if existing, ok := sc.entries[tmpl.FamilyHash]; ok && sc.entryCompatKey(existing) == tmplCompat {
 		if normalizeOriginTarget(existing.OriginTarget) != origin {
 			entry := &StarterEntry{
 				Hash:         tmpl.FamilyHash,
@@ -1143,8 +1180,12 @@ func (sc *StarterCache) Observe(tmpl *StarterTemplate) {
 		return
 	}
 
+	storeHash := tmpl.FamilyHash
+	if prev, exists := sc.entries[storeHash]; exists && normalizeOriginTarget(prev.OriginTarget) == origin && sc.entryCompatKey(prev) != tmplCompat {
+		storeHash = tmpl.FamilyHash + "-" + tmplCompat[:min(8, len(tmplCompat))]
+	}
 	entry := &StarterEntry{
-		Hash:         tmpl.FamilyHash,
+		Hash:         storeHash,
 		OriginTarget: origin,
 		Model:        tmpl.Model,
 		ClientHint:   tmpl.ClientHint,
@@ -1162,7 +1203,7 @@ func (sc *StarterCache) Observe(tmpl *StarterTemplate) {
 		entry.NeedsWarm = true
 		shouldTriggerWarm = true
 	}
-	sc.entries[tmpl.FamilyHash] = entry
+	sc.entries[storeHash] = entry
 	sc.trimLocked()
 	sc.dirty = true
 	sc.mu.Unlock()
