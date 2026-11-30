@@ -207,8 +207,14 @@ func (sc *StarterCache) getCfg() StarterCacheConfig {
 func (sc *StarterCache) applyConfig(nextCfg StarterCacheConfig) {
 	sc.mu.Lock()
 	oldPath := sc.cfg.PersistPath
+	oldCanon := sc.cfg.CanonicalizeTools
 	sc.cfg = nextCfg
 	needSwapDisk := oldPath != nextCfg.PersistPath
+	normalized := 0
+	if nextCfg.CanonicalizeTools && !oldCanon {
+		normalized = sc.normalizeStoredToolsLocked()
+		sc.dedupeLocked()
+	}
 	sc.mu.Unlock()
 
 	if needSwapDisk {
@@ -218,6 +224,9 @@ func (sc *StarterCache) applyConfig(nextCfg StarterCacheConfig) {
 		if nextCfg.PersistPath != "" {
 			sc.loadFromDisk(nextCfg.PersistPath)
 		}
+	} else if normalized > 0 {
+		sc.saveToDisk()
+		sc.triggerWarm()
 	}
 }
 
@@ -789,6 +798,64 @@ func systemMsgsNormalizedEqual(a, b []json.RawMessage) bool {
 	return true
 }
 
+// sortToolsArray deterministically sorts a JSON tools array by tool sort key.
+// Returns (sorted, true) only when the array order actually changed.
+func sortToolsArray(raw json.RawMessage) (json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '[' {
+		return raw, false
+	}
+	var tools []json.RawMessage
+	if err := json.Unmarshal(trimmed, &tools); err != nil || len(tools) <= 1 {
+		return raw, false
+	}
+	type keyedTool struct {
+		key string
+		raw json.RawMessage
+	}
+	items := make([]keyedTool, len(tools))
+	for i, t := range tools {
+		items[i] = keyedTool{key: extractToolSortKey(t), raw: t}
+	}
+	if sort.SliceIsSorted(items, func(i, j int) bool { return items[i].key < items[j].key }) {
+		return raw, false
+	}
+	sort.SliceStable(items, func(i, j int) bool { return items[i].key < items[j].key })
+	sorted := make([]json.RawMessage, len(items))
+	for i, it := range items {
+		sorted[i] = it.raw
+	}
+	out, err := json.Marshal(sorted)
+	if err != nil {
+		return raw, false
+	}
+	return out, true
+}
+
+// normalizeStoredToolsLocked sorts retained entry.Tools arrays when canonicalize_tools
+// is enabled so persisted starters from an earlier uncanonicalized run warm and seed
+// the exact tool ordering used by live requests.
+func (sc *StarterCache) normalizeStoredToolsLocked() int {
+	if !sc.cfg.CanonicalizeTools {
+		return 0
+	}
+	updated := 0
+	for _, e := range sc.entries {
+		if len(e.Tools) == 0 {
+			continue
+		}
+		if sorted, changed := sortToolsArray(e.Tools); changed {
+			e.Tools = sorted
+			e.LastWarmed = time.Time{}
+			e.NeedsWarm = true
+			e.LastWarmAttempt = time.Time{}
+			sc.dirty = true
+			updated++
+		}
+	}
+	return updated
+}
+
 func (sc *StarterCache) entryCompatKey(e *StarterEntry) string {
 	return starterCompatKey(e.OriginTarget, e.Model, e.ExtraOpts, e.Tools, sc.cfg.CanonicalizeTools)
 }
@@ -1192,6 +1259,7 @@ func (sc *StarterCache) loadFromDisk(path string) {
 	if dropped > 0 {
 		sc.dirty = true
 	}
+	sc.normalizeStoredToolsLocked()
 	deduped := sc.dedupeLocked()
 	sc.trimLocked()
 	needSave := sc.dirty
