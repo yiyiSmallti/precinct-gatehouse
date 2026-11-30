@@ -797,7 +797,7 @@ func (r *Router) seedWarmedPrefix(tools json.RawMessage, sysMsgs []json.RawMessa
 	cumEst := make([]int, len(sysMsgs))
 	runningEst := toolsEst
 	for i, m := range sysMsgs {
-		trimmed := compactJSONBytes(m)
+		trimmed := canonicalJSONBytes(m)
 		h := sha256.New()
 		h.Write([]byte(prevHash))
 		h.Write([]byte("|"))
@@ -944,7 +944,7 @@ func (r *Router) analyzeChatBody(body []byte) (*RequestAnalysis, bool) {
 	runningEst := toolsEst
 
 	for i, m := range payload.Messages {
-		trimmed := compactJSONBytes(m)
+		trimmed := canonicalJSONBytes(m)
 		h := sha256.New()
 		h.Write([]byte(prevHash))
 		h.Write([]byte("|"))
