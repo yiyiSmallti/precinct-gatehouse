@@ -644,6 +644,10 @@ func isTimeoutErr(err error) bool {
 }
 
 func probeBackends(backends []*BackendState, mode string, cfgMaxTimeouts int, apiKey string, client *http.Client, logger *slog.Logger, routerName string) {
+	probeBackendsWithCallback(backends, mode, cfgMaxTimeouts, apiKey, client, logger, routerName, nil)
+}
+
+func probeBackendsWithCallback(backends []*BackendState, mode string, cfgMaxTimeouts int, apiKey string, client *http.Client, logger *slog.Logger, routerName string, onRecovered func(backendID string)) {
 	var wg sync.WaitGroup
 	for _, b := range backends {
 		wg.Add(1)
@@ -693,6 +697,9 @@ func probeBackends(backends []*BackendState, mode string, cfgMaxTimeouts int, ap
 				b.lastHealthErr.Store("")
 				if !prevHealthy {
 					logger.Info("backend marked healthy", "provider", routerName, "backend", bCfg.ID)
+					if onRecovered != nil {
+						onRecovered(bCfg.ID)
+					}
 				}
 			} else {
 				b.healthFails.Add(1)
@@ -722,7 +729,11 @@ func (r *Router) startBackgroundLoops(ctx context.Context) {
 				return
 			case <-tk.C:
 				cfg := r.getConfig()
-				probeBackends(r.getBackends(), cfg.Mode, cfg.HealthMaxTimeouts, r.getAPIKey(), client, r.log, r.name)
+				var onRecovered func(string)
+				if cfg.Mode == "active" && cfg.StarterCache != nil && cfg.StarterCache.Enabled {
+					onRecovered = r.starters.OnBackendRecovered
+				}
+				probeBackendsWithCallback(r.getBackends(), cfg.Mode, cfg.HealthMaxTimeouts, r.getAPIKey(), client, r.log, r.name, onRecovered)
 			}
 		}
 	}()

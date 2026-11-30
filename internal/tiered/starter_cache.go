@@ -105,9 +105,10 @@ type StarterEntry struct {
 	LastWarmTarget string                     `json:"last_warm_target,omitempty"`
 	LastWarmPrompt int                        `json:"last_warm_prompt,omitempty"`
 	LastWarmCached int                        `json:"last_warm_cached,omitempty"`
-	LastWarmMs     int64                      `json:"last_warm_ms,omitempty"`
-	LastWarmErr    string                     `json:"last_warm_err,omitempty"`
-	NeedsWarm      bool                       `json:"-"`
+	LastWarmMs      int64     `json:"last_warm_ms,omitempty"`
+	LastWarmErr     string    `json:"last_warm_err,omitempty"`
+	NeedsWarm       bool      `json:"-"`
+	LastWarmAttempt time.Time `json:"-"`
 }
 
 // StarterView is a redacted view of a StarterEntry for admin APIs (omits full prompt text).
@@ -160,11 +161,14 @@ type StarterCache struct {
 	entries map[string]*StarterEntry
 	dirty   bool
 
-	warmMu     sync.Mutex
-	warmCancel context.CancelFunc
+	warmMu      sync.Mutex
+	warmCancel  context.CancelFunc
+	warmRunMu   sync.Mutex
+	warmTrigger chan struct{}
 
 	warming        atomic.Bool
 	toolsReordered atomic.Int64
+	totalDeduped   atomic.Int64
 	totalWarms     atomic.Int64
 	totalWarmHits  atomic.Int64
 	totalWarmFails atomic.Int64
@@ -173,12 +177,23 @@ type StarterCache struct {
 
 func newStarterCache(cfg StarterCacheConfig, router *Router) *StarterCache {
 	sc := &StarterCache{
-		cfg:     cfg,
-		router:  router,
-		entries: make(map[string]*StarterEntry),
+		cfg:         cfg,
+		router:      router,
+		entries:     make(map[string]*StarterEntry),
+		warmTrigger: make(chan struct{}, 1),
 	}
 	sc.loadFromDisk(cfg.PersistPath)
 	return sc
+}
+
+func (sc *StarterCache) triggerWarm() {
+	if sc == nil || sc.warmTrigger == nil {
+		return
+	}
+	select {
+	case sc.warmTrigger <- struct{}{}:
+	default:
+	}
 }
 
 func (sc *StarterCache) getCfg() StarterCacheConfig {
@@ -326,6 +341,88 @@ func compactJSONBytes(raw []byte) []byte {
 	return bytes.TrimSpace(raw)
 }
 
+// canonicalJSONBytes parses JSON with UseNumber and re-marshals it so object keys
+// are deterministically sorted and whitespace is stripped.
+func canonicalJSONBytes(raw []byte) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return compactJSONBytes(trimmed)
+	}
+	out, err := json.Marshal(v)
+	if err != nil {
+		return compactJSONBytes(trimmed)
+	}
+	return out
+}
+
+// canonicalToolsBytes sorts a JSON tools array by tool sort key and canonicalizes
+// every tool object so key ordering or whitespace differences hash identically.
+func canonicalToolsBytes(raw json.RawMessage) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if len(trimmed) >= 2 && trimmed[0] == '[' {
+		var tools []json.RawMessage
+		if json.Unmarshal(trimmed, &tools) == nil {
+			if len(tools) == 0 {
+				return nil
+			}
+			type keyed struct {
+				key string
+				raw json.RawMessage
+			}
+			items := make([]keyed, len(tools))
+			for i, t := range tools {
+				items[i] = keyed{
+					key: extractToolSortKey(t),
+					raw: json.RawMessage(canonicalJSONBytes(t)),
+				}
+			}
+			if len(items) > 1 {
+				sort.SliceStable(items, func(i, j int) bool { return items[i].key < items[j].key })
+			}
+			sorted := make([]json.RawMessage, len(items))
+			for i, it := range items {
+				sorted[i] = it.raw
+			}
+			if out, err := json.Marshal(sorted); err == nil {
+				return out
+			}
+		}
+	}
+	return canonicalJSONBytes(trimmed)
+}
+
+func starterCompatKey(origin, model string, extraOpts map[string]json.RawMessage, tools json.RawMessage) string {
+	h := sha256.New()
+	h.Write([]byte("compat-v1|"))
+	h.Write([]byte(normalizeOriginTarget(origin)))
+	h.Write([]byte("|"))
+	h.Write([]byte(strings.TrimSpace(model)))
+	h.Write([]byte("|"))
+	for _, k := range prefixOptionKeys {
+		h.Write([]byte(k))
+		h.Write([]byte("="))
+		if v, ok := extraOpts[k]; ok {
+			h.Write(canonicalJSONBytes(v))
+		}
+		h.Write([]byte(";"))
+	}
+	h.Write([]byte("|tools="))
+	if ct := canonicalToolsBytes(tools); len(ct) > 0 {
+		th := sha256.Sum256(ct)
+		h.Write(th[:])
+	}
+	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
 func extractStarterTemplate(body []byte, userAgent string, minTokens, maxTokens int) *StarterTemplate {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(body, &top); err != nil {
@@ -392,8 +489,8 @@ func extractStarterTemplate(body []byte, userAgent string, minTokens, maxTokens 
 	model := "DeepSeek-V4.1-Flash-1017"
 	if rawM, ok := top["model"]; ok {
 		var m string
-		if json.Unmarshal(rawM, &m) == nil && m != "" {
-			model = m
+		if json.Unmarshal(rawM, &m) == nil && strings.TrimSpace(m) != "" {
+			model = strings.TrimSpace(m)
 		}
 	}
 
@@ -415,13 +512,13 @@ func extractStarterTemplate(body []byte, userAgent string, minTokens, maxTokens 
 		h.Write([]byte(k))
 		h.Write([]byte("="))
 		if v, ok := extraOpts[k]; ok {
-			h.Write(compactJSONBytes(v))
+			h.Write(canonicalJSONBytes(v))
 		}
 		h.Write([]byte(";"))
 	}
 	h.Write([]byte("|tools="))
-	if len(toolsRaw) > 0 {
-		th := sha256.Sum256(compactJSONBytes(toolsRaw))
+	if ct := canonicalToolsBytes(toolsRaw); len(ct) > 0 {
+		th := sha256.Sum256(ct)
 		h.Write(th[:])
 	}
 	h.Write([]byte("|head="))
@@ -669,6 +766,182 @@ func estimateStarterTokens(sysMsgs []json.RawMessage, tools json.RawMessage) int
 	return total
 }
 
+func systemMsgsNormalizedEqual(a, b []json.RawMessage) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		at := bytes.TrimSpace(a[i])
+		bt := bytes.TrimSpace(b[i])
+		if bytes.Equal(at, bt) {
+			continue
+		}
+		if !bytes.Equal(canonicalJSONBytes(at), canonicalJSONBytes(bt)) {
+			return false
+		}
+	}
+	return true
+}
+
+func (sc *StarterCache) entryCompatKey(e *StarterEntry) string {
+	return starterCompatKey(e.OriginTarget, e.Model, e.ExtraOpts, e.Tools)
+}
+
+func (sc *StarterCache) mergeEntryIntoLocked(dst, src *StarterEntry, mergedMsgs []json.RawMessage, didShrink bool) {
+	wasQualified := dst.Pinned || dst.Hits >= int64(sc.cfg.MinHits)
+	srcWasPinned := src.Pinned && !dst.Pinned
+	dst.Hits += src.Hits
+	dst.Pinned = dst.Pinned || src.Pinned
+	if (dst.Label == "" && src.Label != "") || (srcWasPinned && src.Label != "") {
+		dst.Label = src.Label
+	}
+	if dst.ClientHint == "" && src.ClientHint != "" {
+		dst.ClientHint = src.ClientHint
+	}
+	if !src.FirstSeen.IsZero() && (dst.FirstSeen.IsZero() || src.FirstSeen.Before(dst.FirstSeen)) {
+		dst.FirstSeen = src.FirstSeen
+	}
+	if src.LastSeen.After(dst.LastSeen) {
+		dst.LastSeen = src.LastSeen
+	}
+	if src.LastUsed.After(dst.LastUsed) {
+		dst.LastUsed = src.LastUsed
+	}
+	if didShrink {
+		dst.SystemMsgs = mergedMsgs
+		dst.EstTokens = estimateStarterTokens(mergedMsgs, dst.Tools)
+		dst.LCPShrunk = true
+		dst.LastWarmed = time.Time{}
+		dst.NeedsWarm = true
+		dst.LastWarmAttempt = time.Time{}
+	} else {
+		if src.LastWarmed.After(dst.LastWarmed) {
+			dst.LastWarmed = src.LastWarmed
+			dst.LastWarmTarget = src.LastWarmTarget
+			dst.LastWarmPrompt = src.LastWarmPrompt
+			dst.LastWarmCached = src.LastWarmCached
+			dst.LastWarmMs = src.LastWarmMs
+			dst.LastWarmErr = src.LastWarmErr
+		}
+		if src.NeedsWarm && dst.LastWarmed.IsZero() {
+			dst.NeedsWarm = true
+		}
+		if !wasQualified && (dst.Pinned || dst.Hits >= int64(sc.cfg.MinHits)) && dst.LastWarmed.IsZero() {
+			dst.NeedsWarm = true
+		}
+	}
+}
+
+// dedupeLocked merges duplicate or prefix-overlapping entries within the same compatibility group
+// (same origin target, model, canonical extra options, and canonical tools).
+func (sc *StarterCache) dedupeLocked() int {
+	if len(sc.entries) <= 1 {
+		return 0
+	}
+	groups := make(map[string][]*StarterEntry)
+	for _, e := range sc.entries {
+		key := sc.entryCompatKey(e)
+		groups[key] = append(groups[key], e)
+	}
+	mergedTotal := 0
+	for _, grp := range groups {
+		if len(grp) <= 1 {
+			continue
+		}
+		sort.Slice(grp, func(i, j int) bool {
+			if grp[i].Pinned != grp[j].Pinned {
+				return grp[i].Pinned
+			}
+			if grp[i].Hits != grp[j].Hits {
+				return grp[i].Hits > grp[j].Hits
+			}
+			if !grp[i].LastSeen.Equal(grp[j].LastSeen) {
+				return grp[i].LastSeen.After(grp[j].LastSeen)
+			}
+			return grp[i].Hash < grp[j].Hash
+		})
+
+		kept := make([]*StarterEntry, 0, len(grp))
+		for _, cand := range grp {
+			absorbed := false
+			for _, rep := range kept {
+				if systemMsgsNormalizedEqual(rep.SystemMsgs, cand.SystemMsgs) {
+					sc.mergeEntryIntoLocked(rep, cand, rep.SystemMsgs, false)
+					delete(sc.entries, cand.Hash)
+					mergedTotal++
+					absorbed = true
+					break
+				}
+				shrunk, didShrink, ok := shrinkSystemMessages(rep.SystemMsgs, cand.SystemMsgs)
+				if !ok {
+					continue
+				}
+				if didShrink && rep.Pinned {
+					continue
+				}
+				if didShrink && estimateStarterTokens(shrunk, rep.Tools) < sc.cfg.MinTokens {
+					continue
+				}
+				sc.mergeEntryIntoLocked(rep, cand, shrunk, didShrink)
+				delete(sc.entries, cand.Hash)
+				mergedTotal++
+				absorbed = true
+				break
+			}
+			if !absorbed {
+				kept = append(kept, cand)
+			}
+		}
+	}
+	if mergedTotal > 0 {
+		sc.dirty = true
+		sc.totalDeduped.Add(int64(mergedTotal))
+	}
+	return mergedTotal
+}
+
+func (sc *StarterCache) findCompatMatchLocked(tmpl *StarterTemplate, origin string) (*StarterEntry, []json.RawMessage, bool, bool) {
+	compat := starterCompatKey(origin, tmpl.Model, tmpl.ExtraOpts, tmpl.Tools)
+	var cands []*StarterEntry
+	for _, e := range sc.entries {
+		if sc.entryCompatKey(e) == compat {
+			cands = append(cands, e)
+		}
+	}
+	if len(cands) == 0 {
+		return nil, nil, false, false
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].Pinned != cands[j].Pinned {
+			return cands[i].Pinned
+		}
+		if cands[i].Hits != cands[j].Hits {
+			return cands[i].Hits > cands[j].Hits
+		}
+		return cands[i].LastSeen.After(cands[j].LastSeen)
+	})
+
+	for _, e := range cands {
+		if systemMsgsNormalizedEqual(e.SystemMsgs, tmpl.SystemMsgs) {
+			return e, e.SystemMsgs, false, true
+		}
+	}
+	for _, e := range cands {
+		shrunk, didShrink, ok := shrinkSystemMessages(e.SystemMsgs, tmpl.SystemMsgs)
+		if !ok {
+			continue
+		}
+		if didShrink && e.Pinned {
+			continue
+		}
+		if didShrink && estimateStarterTokens(shrunk, e.Tools) < sc.cfg.MinTokens {
+			continue
+		}
+		return e, shrunk, didShrink, true
+	}
+	return nil, nil, false, false
+}
+
 func (sc *StarterCache) Observe(tmpl *StarterTemplate) {
 	if tmpl == nil {
 		return
@@ -682,12 +955,12 @@ func (sc *StarterCache) Observe(tmpl *StarterTemplate) {
 		return
 	}
 	now := time.Now()
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
+	shouldTriggerWarm := false
 
+	sc.mu.Lock()
 	if existing, ok := sc.entries[tmpl.FamilyHash]; ok {
 		if normalizeOriginTarget(existing.OriginTarget) != origin {
-			sc.entries[tmpl.FamilyHash] = &StarterEntry{
+			entry := &StarterEntry{
 				Hash:         tmpl.FamilyHash,
 				OriginTarget: origin,
 				Model:        tmpl.Model,
@@ -702,17 +975,28 @@ func (sc *StarterCache) Observe(tmpl *StarterTemplate) {
 				LastSeen:     now,
 				LastUsed:     now,
 			}
+			if cfg.MinHits <= 1 {
+				entry.NeedsWarm = true
+				shouldTriggerWarm = true
+			}
+			sc.entries[tmpl.FamilyHash] = entry
 			sc.dirty = true
+			sc.mu.Unlock()
+			if shouldTriggerWarm {
+				sc.triggerWarm()
+			}
 			return
 		}
+		wasQualified := existing.Pinned || existing.Hits >= int64(cfg.MinHits)
 		existing.Hits++
 		existing.LastSeen = now
 		existing.LastUsed = now
 		if existing.ClientHint == "" && tmpl.ClientHint != "" {
 			existing.ClientHint = tmpl.ClientHint
 		}
-		if !existing.Pinned && !systemMsgsEqual(existing.SystemMsgs, tmpl.SystemMsgs) {
-			if shrunk, didShrink, ok := shrinkSystemMessages(existing.SystemMsgs, tmpl.SystemMsgs); ok && didShrink {
+		didShrink := false
+		if !existing.Pinned && !systemMsgsNormalizedEqual(existing.SystemMsgs, tmpl.SystemMsgs) {
+			if shrunk, shrunkFlag, ok := shrinkSystemMessages(existing.SystemMsgs, tmpl.SystemMsgs); ok && shrunkFlag {
 				newEst := estimateStarterTokens(shrunk, existing.Tools)
 				if newEst >= cfg.MinTokens {
 					existing.SystemMsgs = shrunk
@@ -720,19 +1004,70 @@ func (sc *StarterCache) Observe(tmpl *StarterTemplate) {
 					existing.LCPShrunk = true
 					existing.LastWarmed = time.Time{}
 					existing.NeedsWarm = true
+					existing.LastWarmAttempt = time.Time{}
 					sc.dirty = true
-					sc.router.log.Info("starter LCP-shrunk", "provider", sc.router.name, "family", existing.Hash[:12], "client", existing.ClientHint, "est_tokens", existing.EstTokens, "hits", existing.Hits)
+					didShrink = true
+					sc.router.log.Info("starter LCP-shrunk", "provider", sc.router.name, "family", existing.Hash[:min(12, len(existing.Hash))], "client", existing.ClientHint, "est_tokens", existing.EstTokens, "hits", existing.Hits)
+					sc.dedupeLocked()
 				}
 			}
 		}
-		if existing.Hits == int64(cfg.MinHits) {
+		nowQualified := existing.Pinned || existing.Hits >= int64(cfg.MinHits)
+		if !wasQualified && nowQualified {
+			if existing.LastWarmed.IsZero() {
+				existing.NeedsWarm = true
+			}
 			sc.dirty = true
-			sc.router.log.Info("starter auto-qualified", "provider", sc.router.name, "family", existing.Hash[:12], "client", existing.ClientHint, "est_tokens", existing.EstTokens, "tools", existing.ToolsCount, "hits", existing.Hits)
+			shouldTriggerWarm = true
+			sc.router.log.Info("starter auto-qualified", "provider", sc.router.name, "family", existing.Hash[:min(12, len(existing.Hash))], "client", existing.ClientHint, "est_tokens", existing.EstTokens, "tools", existing.ToolsCount, "hits", existing.Hits)
+		} else if didShrink && nowQualified {
+			shouldTriggerWarm = true
+		}
+		sc.mu.Unlock()
+		if shouldTriggerWarm {
+			sc.triggerWarm()
 		}
 		return
 	}
 
-	sc.entries[tmpl.FamilyHash] = &StarterEntry{
+	if matched, shrunk, didShrink, ok := sc.findCompatMatchLocked(tmpl, origin); ok {
+		wasQualified := matched.Pinned || matched.Hits >= int64(cfg.MinHits)
+		matched.Hits++
+		matched.LastSeen = now
+		matched.LastUsed = now
+		if matched.ClientHint == "" && tmpl.ClientHint != "" {
+			matched.ClientHint = tmpl.ClientHint
+		}
+		if didShrink {
+			matched.SystemMsgs = shrunk
+			matched.EstTokens = estimateStarterTokens(shrunk, matched.Tools)
+			matched.LCPShrunk = true
+			matched.LastWarmed = time.Time{}
+			matched.NeedsWarm = true
+			matched.LastWarmAttempt = time.Time{}
+			sc.router.log.Info("starter deduped & LCP-shrunk", "provider", sc.router.name, "family", matched.Hash[:min(12, len(matched.Hash))], "incoming", tmpl.FamilyHash[:min(12, len(tmpl.FamilyHash))], "est_tokens", matched.EstTokens, "hits", matched.Hits)
+			sc.dedupeLocked()
+		}
+		sc.totalDeduped.Add(1)
+		sc.dirty = true
+		nowQualified := matched.Pinned || matched.Hits >= int64(cfg.MinHits)
+		if !wasQualified && nowQualified {
+			if matched.LastWarmed.IsZero() {
+				matched.NeedsWarm = true
+			}
+			shouldTriggerWarm = true
+			sc.router.log.Info("starter auto-qualified", "provider", sc.router.name, "family", matched.Hash[:min(12, len(matched.Hash))], "client", matched.ClientHint, "est_tokens", matched.EstTokens, "tools", matched.ToolsCount, "hits", matched.Hits)
+		} else if didShrink && nowQualified {
+			shouldTriggerWarm = true
+		}
+		sc.mu.Unlock()
+		if shouldTriggerWarm {
+			sc.triggerWarm()
+		}
+		return
+	}
+
+	entry := &StarterEntry{
 		Hash:         tmpl.FamilyHash,
 		OriginTarget: origin,
 		Model:        tmpl.Model,
@@ -747,8 +1082,17 @@ func (sc *StarterCache) Observe(tmpl *StarterTemplate) {
 		LastSeen:     now,
 		LastUsed:     now,
 	}
+	if cfg.MinHits <= 1 {
+		entry.NeedsWarm = true
+		shouldTriggerWarm = true
+	}
+	sc.entries[tmpl.FamilyHash] = entry
 	sc.trimLocked()
 	sc.dirty = true
+	sc.mu.Unlock()
+	if shouldTriggerWarm {
+		sc.triggerWarm()
+	}
 }
 
 func (sc *StarterCache) enforceTarget(routerTarget string) {
@@ -839,12 +1183,15 @@ func (sc *StarterCache) loadFromDisk(path string) {
 	if dropped > 0 {
 		sc.dirty = true
 	}
+	deduped := sc.dedupeLocked()
+	sc.trimLocked()
+	needSave := sc.dirty
 	count := len(sc.entries)
 	sc.mu.Unlock()
-	if dropped > 0 {
+	if needSave {
 		sc.saveToPath(path)
 	}
-	sc.router.log.Info("loaded starter prefixes", "provider", sc.router.name, "count", count, "path", path)
+	sc.router.log.Info("loaded starter prefixes", "provider", sc.router.name, "count", count, "dropped", dropped, "deduped", deduped, "path", path)
 }
 
 func (sc *StarterCache) saveToDisk() {
@@ -911,14 +1258,17 @@ func (sc *StarterCache) syncWarmLoop(parent context.Context, shouldRun bool) {
 
 	go func() {
 		cfg := sc.getCfg()
-		timer := time.NewTimer(time.Duration(cfg.StartupDelaySec) * time.Second)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
+		if cfg.StartupDelaySec > 0 {
+			timer := time.NewTimer(time.Duration(cfg.StartupDelaySec) * time.Second)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 		}
 		sc.WarmDue(false, "")
+		sc.saveToDisk()
 		for {
 			cur := sc.getCfg()
 			interval := cur.CheckIntervalSec
@@ -930,12 +1280,45 @@ func (sc *StarterCache) syncWarmLoop(parent context.Context, shouldRun bool) {
 			case <-ctx.Done():
 				tk.Stop()
 				return
+			case <-sc.warmTrigger:
+				tk.Stop()
+				sc.WarmDue(false, "")
+				sc.saveToDisk()
 			case <-tk.C:
 				sc.WarmDue(false, "")
 				sc.saveToDisk()
 			}
 		}
 	}()
+}
+
+// OnBackendRecovered marks qualified starters that were previously warmed on backendID
+// (or never warmed yet) as needing warm-up and wakes the warm loop.
+func (sc *StarterCache) OnBackendRecovered(backendID string) {
+	if sc == nil || backendID == "" {
+		return
+	}
+	cfg := sc.getCfg()
+	if !cfg.Enabled {
+		return
+	}
+	marked := 0
+	sc.mu.Lock()
+	for _, e := range sc.entries {
+		if !e.Pinned && e.Hits < int64(cfg.MinHits) {
+			continue
+		}
+		if e.LastWarmTarget == backendID || e.LastWarmed.IsZero() {
+			e.NeedsWarm = true
+			e.LastWarmAttempt = time.Time{}
+			marked++
+		}
+	}
+	sc.mu.Unlock()
+	if marked > 0 {
+		sc.router.log.Info("backend recovered, scheduling starter warm-up", "provider", sc.router.name, "backend", backendID, "starters", marked)
+		sc.triggerWarm()
+	}
 }
 
 func (sc *StarterCache) buildWarmupPayload(e *StarterEntry) ([]byte, error) {
@@ -993,13 +1376,27 @@ func (sc *StarterCache) WarmDue(force bool, onlyHash string) []WarmResult {
 	if !cfg.Enabled {
 		return nil
 	}
-	if !sc.warming.CompareAndSwap(false, true) {
+	if force {
+		sc.warmRunMu.Lock()
+	} else if !sc.warmRunMu.TryLock() {
 		return nil
 	}
-	defer sc.warming.Store(false)
+	sc.warming.Store(true)
+	defer func() {
+		sc.warming.Store(false)
+		sc.warmRunMu.Unlock()
+	}()
 
 	now := time.Now()
 	keepAlive := time.Duration(cfg.KeepAliveSec) * time.Second
+	activeWindow := keepAlive * 6
+	if activeWindow < 30*time.Minute {
+		activeWindow = 30 * time.Minute
+	}
+	failBackoff := keepAlive
+	if failBackoff < 60*time.Second {
+		failBackoff = 60 * time.Second
+	}
 
 	sc.mu.RLock()
 	var due []*StarterEntry
@@ -1010,12 +1407,20 @@ func (sc *StarterCache) WarmDue(force bool, onlyHash string) []WarmResult {
 		if !force && !e.Pinned && e.Hits < int64(cfg.MinHits) {
 			continue
 		}
+		if !force && e.LastWarmErr != "" && !e.LastWarmAttempt.IsZero() && now.Sub(e.LastWarmAttempt) < failBackoff {
+			continue
+		}
 		lastTouch := e.LastWarmed
 		if e.LastUsed.After(lastTouch) {
 			lastTouch = e.LastUsed
 		}
-		if !force && !e.NeedsWarm && !lastTouch.IsZero() && now.Sub(lastTouch) < keepAlive {
-			continue
+		if !force && !e.NeedsWarm {
+			if !lastTouch.IsZero() && now.Sub(lastTouch) < keepAlive {
+				continue
+			}
+			if !e.Pinned && !e.LastUsed.IsZero() && now.Sub(e.LastUsed) > activeWindow {
+				continue
+			}
 		}
 		cp := *e
 		due = append(due, &cp)
@@ -1081,6 +1486,7 @@ func (sc *StarterCache) warmOne(entry *StarterEntry, backend *BackendState) Warm
 			sc.mu.Lock()
 			if cur, ok := sc.entries[entry.Hash]; ok {
 				cur.LastWarmErr = errMsg
+				cur.LastWarmAttempt = time.Now()
 			}
 			sc.mu.Unlock()
 			sc.router.log.Warn("starter warmup blocked by redaction policy", "provider", sc.router.name, "hash", entry.Hash[:min(12, len(entry.Hash))], "backend", bCfg.ID, "err", errMsg)
@@ -1132,6 +1538,7 @@ func (sc *StarterCache) warmOne(entry *StarterEntry, backend *BackendState) Warm
 		if cur, ok := sc.entries[entry.Hash]; ok {
 			cur.LastWarmErr = errMsg
 			cur.LastWarmMs = durMs
+			cur.LastWarmAttempt = time.Now()
 		}
 		sc.mu.Unlock()
 		sc.router.log.Warn("starter warm failed", "provider", sc.router.name, "hash", entry.Hash[:min(12, len(entry.Hash))], "backend", bCfg.ID, "ms", durMs, "err", errMsg)
@@ -1151,6 +1558,7 @@ func (sc *StarterCache) warmOne(entry *StarterEntry, backend *BackendState) Warm
 	sc.mu.Lock()
 	if cur, ok := sc.entries[entry.Hash]; ok {
 		cur.LastWarmed = now
+		cur.LastWarmAttempt = now
 		cur.NeedsWarm = false
 		cur.LastWarmTarget = bCfg.ID
 		cur.LastWarmPrompt = promptToks
@@ -1200,6 +1608,7 @@ func (sc *StarterCache) Summary() map[string]any {
 		"enabled":            cfg.Enabled,
 		"canonicalize_tools": cfg.CanonicalizeTools,
 		"tools_reordered":    sc.toolsReordered.Load(),
+		"total_deduped":      sc.totalDeduped.Load(),
 		"tracked":            tracked,
 		"active_warm_set":    qualified,
 		"pinned":             pinned,
@@ -1272,11 +1681,14 @@ func (sc *StarterCache) Pin(hash string, pinned bool, label string) (StarterView
 	cfg := sc.getCfg()
 	sc.mu.Lock()
 	var matched *StarterEntry
+	triggerWarm := false
 	for k, e := range sc.entries {
 		if k == hash || strings.HasPrefix(k, hash) {
 			e.Pinned = pinned
 			if pinned && e.LastWarmed.IsZero() {
 				e.NeedsWarm = true
+				e.LastWarmAttempt = time.Time{}
+				triggerWarm = true
 			}
 			if label != "" {
 				e.Label = label
@@ -1303,6 +1715,9 @@ func (sc *StarterCache) Pin(hash string, pinned bool, label string) (StarterView
 		return StarterView{}, ErrStarterNotFound
 	}
 	sc.saveToDisk()
+	if triggerWarm {
+		sc.triggerWarm()
+	}
 	return out, nil
 }
 

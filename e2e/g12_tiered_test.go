@@ -609,3 +609,258 @@ routing_groups:
 		rNoComp.Header.Get("X-Context-Compressed"), stage2Ready, lastCPsRaw,
 		rComp2.Status, rComp2.Header.Get("X-Context-Compressed"), sDelCP, rawDelCP, rawCPAfterDel)
 }
+
+func TestG12StarterDedupAndAutoWarmup(t *testing.T) {
+	rep := newReport(t, "G12b-starter-warmup", "G12b Starter 缓存预热去重与自动预热",
+		"验证 Starter 缓存预热的运行期去重（tools JSON 字段顺序差异、LCP 公共前缀合并）、达标后事件驱动即时自动预热（不依赖长周期轮询），以及后端故障恢复后自动重新预热。")
+
+	var warmerReqs atomic.Int32
+	t1 := &fakeTierBackend{id: "t1"}
+	t1.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/get_server_info" {
+			if t1.down.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":"down"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"model_path":"fake-t1"}`))
+			return
+		}
+		if t1.down.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"down"}`))
+			return
+		}
+		if strings.Contains(r.Header.Get("User-Agent"), "warmer") {
+			warmerReqs.Add(1)
+		}
+		raw, _ := io.ReadAll(r.Body)
+		var reqObj map[string]any
+		_ = json.Unmarshal(raw, &reqObj)
+		t1.mu.Lock()
+		t1.reqs = append(t1.reqs, reqObj)
+		t1.mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":      "chatcmpl-t1",
+			"object":  "chat.completion",
+			"created": 1795000000,
+			"model":   "deepseek-v3",
+			"choices": []any{map[string]any{
+				"index":         0,
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": "[t1] ok"},
+			}},
+			"usage": map[string]any{
+				"prompt_tokens":     1600,
+				"completion_tokens": 1,
+				"total_tokens":      1601,
+				"prompt_tokens_details": map[string]any{
+					"cached_tokens": 1200,
+				},
+			},
+		})
+	}))
+	t.Cleanup(t1.srv.Close)
+
+	adminAddr := freePort(t)
+	cfgYAML := fmt.Sprintf(`
+listen: {{LISTEN}}
+mode: personal
+admin:
+  listen: %s
+  session_ttl: 1h
+providers:
+  - name: ds
+    target: local
+    models: [deepseek-v3]
+    tiered:
+      mode: active
+      heavy_miss_threshold: 10000
+      health_interval_sec: 1
+      zh_think_anchor: false
+      backends:
+        - id: t1
+          url: %s
+          tier: 1
+          max_context_tokens: 200000
+          max_safe_input: 180000
+          promote_at: 180000
+          speed_score: 100
+      starter_cache:
+        enabled: true
+        canonicalize_tools: true
+        min_tokens: 400
+        max_tokens: 100000
+        min_hits: 2
+        max_entries: 32
+        keepalive_sec: 240
+        check_interval_sec: 60
+        startup_delay_sec: 1
+        entry_ttl_hours: 24
+default_group: main
+routing_groups:
+  main:
+    type: order
+    members: [ds/deepseek-v3]
+`, adminAddr, t1.srv.URL)
+
+	g := startGateway(t, cfgYAML, nil)
+	adminBase := "http://" + adminAddr
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if resp, err := http.Get(adminBase + "/admin/"); err == nil {
+			resp.Body.Close()
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	pwCmd := exec.Command(gatehouse, "admin", "set-password", "--config", filepath.Join(g.Dir, "config.yaml"))
+	pwCmd.Stdin = strings.NewReader("admin12345\n")
+	if out, err := pwCmd.CombinedOutput(); err != nil {
+		t.Fatalf("admin set-password: %v\n%s", err, out)
+	}
+
+	jar, _ := cookiejar.New(nil)
+	admClient := &http.Client{Jar: jar}
+	doAdm := func(method, path string, body any) (int, map[string]any, string) {
+		t.Helper()
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, adminBase+path, rdr)
+		req.Header.Set("X-Gatehouse-Admin", "1")
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := admClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		var m map[string]any
+		_ = json.Unmarshal(raw, &m)
+		return resp.StatusCode, m, string(raw)
+	}
+	if st, _, raw := doAdm(http.MethodPost, "/admin/api/login", map[string]string{"username": "admin", "password": "admin12345"}); st != 200 {
+		t.Fatalf("admin login failed: %d %s", st, raw)
+	}
+
+	rawKeyOut := g.CLI(t, "apikey", "create", "--json", "--name", "e2e-starter-auto")
+	var keyRes struct {
+		Key string `json:"key"`
+	}
+	if idx := strings.Index(rawKeyOut, "{"); idx < 0 || json.Unmarshal([]byte(rawKeyOut[idx:]), &keyRes) != nil || keyRes.Key == "" {
+		t.Fatalf("apikey create --json output: %s", rawKeyOut)
+	}
+	tok := keyRes.Key
+
+	// Wait past startup_delay_sec=1 so the warmLoop enters its event-driven select loop (check_interval_sec=60).
+	time.Sleep(1300 * time.Millisecond)
+
+	// 1. Send two requests with the same long static prefix (>2048B), different dynamic tails,
+	// and tools with different array order & JSON key order.
+	staticPrefix := strings.Repeat("You are an automated verification agent operating inside precinct-gatehouse. Follow strict rules.\n", 36)
+	rawReq1 := fmt.Sprintf(`{"model":"ds/deepseek-v3","messages":[{"role":"system","content":%q},{"role":"user","content":"run task 1"}],"tools":[{"type":"function","function":{"description":"run shell","name":"Bash"}},{"type":"function","function":{"description":"read file","name":"Read"}}]}`, staticPrefix+"\nWorkspace: /srv/repo-alpha\nSession: s-001")
+	rawReq2 := fmt.Sprintf(`{"model":"ds/deepseek-v3","messages":[{"role":"system","content":%q},{"role":"user","content":"run task 2"}],"tools":[{"type":"function","function":{"name":"Read","description":"read file"}},{"type":"function","function":{"name":"Bash","description":"run shell"}}]}`, staticPrefix+"\nWorkspace: /srv/repo-beta\nSession: s-002")
+
+	sendRawChat := func(rawBody string) int {
+		req, _ := http.NewRequest(http.MethodPost, g.URL+"/chat/completions", strings.NewReader(rawBody))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "claude-code/2.0")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	st1 := sendRawChat(rawReq1)
+	st2 := sendRawChat(rawReq2)
+
+	// Poll up to 5s (far less than check_interval_sec=60) for event-driven auto-warmup to finish.
+	autoWarmed := false
+	var stArr []any
+	var lastStRaw, lastTieredRaw string
+	var totalWarms float64
+	warmDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(warmDeadline) {
+		_, stMap, rawSt := doAdm(http.MethodGet, "/admin/api/tiered/ds/starters", nil)
+		_, tMap, rawT := doAdm(http.MethodGet, "/admin/api/tiered", nil)
+		lastStRaw, lastTieredRaw = rawSt, rawT
+		stArr, _ = stMap["starters"].([]any)
+		if ps, _ := tMap["providers"].([]any); len(ps) > 0 {
+			if p0, _ := ps[0].(map[string]any); p0 != nil {
+				if sc, _ := p0["starter_cache"].(map[string]any); sc != nil {
+					totalWarms, _ = sc["total_warms"].(float64)
+				}
+			}
+		}
+		if len(stArr) == 1 && totalWarms >= 1 && warmerReqs.Load() >= 1 {
+			if s0, _ := stArr[0].(map[string]any); s0 != nil && fmt.Sprint(s0["last_warmed"]) != "" {
+				autoWarmed = true
+				break
+			}
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	var s0Hits float64
+	var s0Shrunk bool
+	var s0Target string
+	if len(stArr) == 1 {
+		if s0, _ := stArr[0].(map[string]any); s0 != nil {
+			s0Hits, _ = s0["hits"].(float64)
+			s0Shrunk, _ = s0["lcp_shrunk"].(bool)
+			s0Target = fmt.Sprint(s0["last_warm_target"])
+		}
+	}
+	rep.Check("1. 乱序/不同键序 tools + 动态尾部请求合并去重为 1 条并做 LCP 收缩",
+		st1 == 200 && st2 == 200 && len(stArr) == 1 && s0Hits == 2 && s0Shrunk,
+		"st=(%d,%d) count=%d hits=%v shrunk=%v starters=%s", st1, st2, len(stArr), s0Hits, s0Shrunk, lastStRaw)
+
+	rep.Check("2. 达标后无需手动调用 warm，5s 内事件驱动自动完成预热 (远小于 60s 轮询间隔)",
+		autoWarmed && s0Target == "t1" && totalWarms >= 1 && warmerReqs.Load() >= 1,
+		"autoWarmed=%v target=%q totalWarms=%v warmerReqs=%d tiered=%s",
+		autoWarmed, s0Target, totalWarms, warmerReqs.Load(), lastTieredRaw)
+
+	// 3. Backend goes down and recovers -> auto re-warm without waiting 60s poll
+	warmsBeforeRecover := warmerReqs.Load()
+	t1.down.Store(true)
+	downDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(downDeadline) {
+		_, tm, _ := doAdm(http.MethodGet, "/admin/api/tiered", nil)
+		if ps, _ := tm["providers"].([]any); len(ps) > 0 {
+			if p0, _ := ps[0].(map[string]any); p0 != nil {
+				if bs, _ := p0["backends"].([]any); len(bs) > 0 {
+					if b0, _ := bs[0].(map[string]any); b0 != nil && b0["healthy"] == false {
+						break
+					}
+				}
+			}
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	t1.down.Store(false)
+	rewarmed := false
+	recoverDeadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(recoverDeadline) {
+		if warmerReqs.Load() > warmsBeforeRecover {
+			rewarmed = true
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	rep.Check("3. 后端 t1 故障恢复 healthy 后自动触发重新预热",
+		rewarmed,
+		"warmerReqs=%d->%d", warmsBeforeRecover, warmerReqs.Load())
+}
