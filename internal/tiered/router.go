@@ -644,6 +644,10 @@ func isTimeoutErr(err error) bool {
 }
 
 func probeBackends(backends []*BackendState, mode string, cfgMaxTimeouts int, apiKey string, client *http.Client, logger *slog.Logger, routerName string) {
+	probeBackendsWithCallback(backends, mode, cfgMaxTimeouts, apiKey, client, logger, routerName, nil)
+}
+
+func probeBackendsWithCallback(backends []*BackendState, mode string, cfgMaxTimeouts int, apiKey string, client *http.Client, logger *slog.Logger, routerName string, onRecovered func(backendID string)) {
 	var wg sync.WaitGroup
 	for _, b := range backends {
 		wg.Add(1)
@@ -693,6 +697,9 @@ func probeBackends(backends []*BackendState, mode string, cfgMaxTimeouts int, ap
 				b.lastHealthErr.Store("")
 				if !prevHealthy {
 					logger.Info("backend marked healthy", "provider", routerName, "backend", bCfg.ID)
+					if onRecovered != nil {
+						onRecovered(bCfg.ID)
+					}
 				}
 			} else {
 				b.healthFails.Add(1)
@@ -722,7 +729,11 @@ func (r *Router) startBackgroundLoops(ctx context.Context) {
 				return
 			case <-tk.C:
 				cfg := r.getConfig()
-				probeBackends(r.getBackends(), cfg.Mode, cfg.HealthMaxTimeouts, r.getAPIKey(), client, r.log, r.name)
+				var onRecovered func(string)
+				if cfg.Mode == "active" && cfg.StarterCache != nil && cfg.StarterCache.Enabled {
+					onRecovered = r.starters.OnBackendRecovered
+				}
+				probeBackendsWithCallback(r.getBackends(), cfg.Mode, cfg.HealthMaxTimeouts, r.getAPIKey(), client, r.log, r.name, onRecovered)
 			}
 		}
 	}()
@@ -777,7 +788,7 @@ func (r *Router) seedWarmedPrefix(tools json.RawMessage, sysMsgs []json.RawMessa
 	var toolsHash [32]byte
 	toolsEst := 0
 	if len(tools) > 0 && !bytes.Equal(bytes.TrimSpace(tools), []byte("null")) {
-		t := compactJSONBytes(tools)
+		t := canonicalJSONBytes(tools)
 		toolsHash = sha256.Sum256(t)
 		toolsEst = estimateTextTokens(string(t))
 	}
@@ -786,7 +797,7 @@ func (r *Router) seedWarmedPrefix(tools json.RawMessage, sysMsgs []json.RawMessa
 	cumEst := make([]int, len(sysMsgs))
 	runningEst := toolsEst
 	for i, m := range sysMsgs {
-		trimmed := compactJSONBytes(m)
+		trimmed := canonicalJSONBytes(m)
 		h := sha256.New()
 		h.Write([]byte(prevHash))
 		h.Write([]byte("|"))
@@ -921,7 +932,7 @@ func (r *Router) analyzeChatBody(body []byte) (*RequestAnalysis, bool) {
 	toolsEst := 0
 	var toolsHash [32]byte
 	if len(payload.Tools) > 0 && !bytes.Equal(bytes.TrimSpace(payload.Tools), []byte("null")) {
-		t := compactJSONBytes(payload.Tools)
+		t := canonicalJSONBytes(payload.Tools)
 		toolsHash = sha256.Sum256(t)
 		toolsEst = estimateTextTokens(string(t))
 	}
@@ -933,7 +944,7 @@ func (r *Router) analyzeChatBody(body []byte) (*RequestAnalysis, bool) {
 	runningEst := toolsEst
 
 	for i, m := range payload.Messages {
-		trimmed := compactJSONBytes(m)
+		trimmed := canonicalJSONBytes(m)
 		h := sha256.New()
 		h.Write([]byte(prevHash))
 		h.Write([]byte("|"))
