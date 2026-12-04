@@ -1,3 +1,5 @@
 /dist/
 /gatehouse
 /gatehouse.exe
+/e2e/report/
+/plugins/astrlink-detector/eval/results/*.md

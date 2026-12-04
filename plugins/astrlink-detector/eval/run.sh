@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproduce the AstrLink Guard evaluation (plugins/astrlink-detector/eval/REPORT.md).
+# Reproduce the AstrLink Guard evaluation. Markdown and JSON results go to eval/results/.
 #
 #   ORT_LIB=/path/to/libonnxruntime.1.27.0.dylib \
 #   ASTRLINK_DIR=/path/to/astrlink-guard/int8 \
