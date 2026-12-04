@@ -19,7 +19,7 @@ func TestNoStdoutWritesInPlugin(t *testing.T) {
 			return err
 		}
 		if d.IsDir() {
-			if d.Name() == "eval" || d.Name() == "bench" || strings.HasPrefix(d.Name(), ".") {
+			if path != "." && (d.Name() == "eval" || d.Name() == "bench" || strings.HasPrefix(d.Name(), ".")) {
 				return filepath.SkipDir
 			}
 			return nil

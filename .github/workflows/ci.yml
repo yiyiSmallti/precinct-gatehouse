@@ -37,6 +37,7 @@ jobs:
           CGO_ENABLED: "1"
         run: |
           go vet ./...
+          go test -count=1 -run '^TestNoStdoutWritesInPlugin$' .
           go build -trimpath -ldflags "-s -w" -o astrlink-detector-linux-amd64 .
       - uses: actions/upload-artifact@v4
         with:
