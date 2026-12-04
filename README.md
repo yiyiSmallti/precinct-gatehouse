@@ -15,7 +15,7 @@
 
 ---
 
-**导航**：[定位与能力](#定位与核心能力) · [快速开始](#快速开始个人模式) · [团队网关](#作为团队网关替代-new-api) · [内置智能路由](#内置智能分层路由providers-tiered) · [org 模式](#org-模式) · [相关文档](#文档)
+**导航**：[定位与能力](#定位与核心能力) · [快速开始](#快速开始个人模式) · [团队网关](#作为团队网关替代-new-api) · [内置智能路由](#内置智能分层路由providerstiered) · [org 模式](#org-模式) · [相关文档](#文档)
 
 ---
 
@@ -43,10 +43,9 @@
 
 | 文档 | 说明 |
 | --- | --- |
-| [首期 PRD](docs/PRD.md) | 产品目标、用户场景、功能与非功能需求、验收标准 |
-| [首期执行 Spec](docs/SPEC.md) | 技术栈、模块划分、流水线与插件接口设计、已知差异 |
+| [开发与集成参考](docs/SPEC.md) | 请求约定、插件接口、流水线与实现限制 |
 | [持续交付指南（CD）](docs/CD.md) | GitHub Actions 自动构建、镜像中转同步、原子发布与回滚 |
-| [端到端验收报告](e2e/report/) | `go test -v ./e2e/` 生成的各场景验收报告 |
+| [AstrLink 检测器](plugins/astrlink-detector/README.md) | 模型与运行库、插件配置、构建和验收 |
 
 ---
 
@@ -79,7 +78,7 @@ Open the console to create the admin account (one-time setup code XXXXXXXXXX): h
 
 - **常用命令**：`gatehouse token issue|revoke|list`、`gatehouse redact try`、`gatehouse report`
 - **决策可观测性**：响应头附带 `X-Gatehouse-Model`、`X-Gatehouse-Rule`、`X-Gatehouse-Redaction` 等字段；审计日志记录在 `~/.gatehouse/audit/`（仅含脱敏类别计数，不含明文）。
-- **端到端验收**：运行 `go test -v ./e2e/`，验收报告输出至 [`e2e/report/`](e2e/report/)。
+- **端到端验收**：运行 `go test -count=1 -v ./e2e/`，报告生成到 `e2e/report/`。CI 将这些报告上传为 `e2e-report` 构建产物。
 
 ### 4. 内网自建模型部署提示
 

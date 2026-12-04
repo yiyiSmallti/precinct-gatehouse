@@ -52,7 +52,7 @@ redaction:
       on_error: rules_only               # 超时、出错或插件重启中时只用规则继续
 ```
 
-阈值来自 [评测](eval/REPORT.md)：人名常见误报是产品名，日期常见误报是相对时间，所以这两类用 0.9；账号召回最弱、精确率高，用 0.7。`max_action` 不要设成 `block`：在真实编程请求里，模型平均每 1 万 token 约有 0.3 处误报（大多是 `common_secret`）。
+人名常见误报为产品名，日期常见误报为相对时间，因此示例中两类阈值设为 0.9。账号召回较弱、精确率较高，阈值设为 0.7。模型可能误报，建议将 `max_action` 设为 `mask`。
 
 网关按（插件名, 文本）缓存检测结果，多轮对话的历史消息不会重扫；但首轮长请求仍要全量检测（本机 M4 约 1 秒 2 万字符，13 万 token 约 15–22 秒），`timeout` 按实际请求长度设。
 
@@ -90,11 +90,11 @@ redaction:
 
 ## 验收与评测
 
-- 端到端验收：`e2e/g19_astrlink_test.go`（需本机模型，CI 只编译）：
+- 从仓库根目录运行 [G19 端到端验收](../../e2e/g19_astrlink_test.go)。默认 CI 环境未提供模型和 ONNX Runtime，会跳过 G19。
 
   ```bash
   ASTRLINK_DIR=/path/to/astrlink-guard/int8 ORT_LIB=/path/to/libonnxruntime.1.27.0.dylib go test ./e2e/ -run TestG19AstrLink -count=1
   ```
 
-  报告在 `e2e/report/G19-astrlink.md`。
-- 模型评测（样本集、分词器与 HF 对拍、阈值、误报密度、性能）：[eval/REPORT.md](eval/REPORT.md)，复现脚本 `eval/run.sh`。
+  运行后在 `e2e/report/G19-astrlink.md` 查看生成的报告。
+- 模型评测从仓库根目录运行 [`plugins/astrlink-detector/eval/run.sh`](eval/run.sh)。使用上面的 `ASTRLINK_DIR` 和 `ORT_LIB`，可用 `ASTRLINK_FP32_DIR` 追加 FP32 对照。`eval` 生成准确率报告到 `eval/results/`，`scan` 检查代码误报，`perf` 测量吞吐。分词器和推理对拍的 Python 依赖见脚本。

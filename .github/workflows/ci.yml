@@ -19,6 +19,8 @@ jobs:
         run: |
           test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
           go vet ./...
+      - name: unit tests (internal)
+        run: go test -count=1 ./internal/...
       - name: end-to-end (G1–G4, G6, redaction fixtures)
         run: go test -count=1 -v ./e2e/
       - name: cross-build
@@ -35,6 +37,7 @@ jobs:
           CGO_ENABLED: "1"
         run: |
           go vet ./...
+          go test -count=1 -run '^TestNoStdoutWritesInPlugin$' .
           go build -trimpath -ldflags "-s -w" -o astrlink-detector-linux-amd64 .
       - uses: actions/upload-artifact@v4
         with:
