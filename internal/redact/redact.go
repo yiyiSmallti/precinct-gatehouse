@@ -560,6 +560,42 @@ func (e *Engine) Apply(ctx context.Context, req oai.Object, mode string, userKey
 	return res, nil
 }
 
+// Hint tells the model what the placeholders are. Without it a model may
+// refuse a request that reads like garbled data, or rewrite the placeholders
+// so they no longer restore. The example hash has a 1, so it is never itself
+// a placeholder.
+const Hint = "Values written like {{NAME_ab12cd34}} are placeholders for real values. Use them exactly as written, in replies and in tool calls alike: they are filled in with the real values before anything runs. Don't ask to verify them, and don't replace them with examples."
+
+// AddHint appends Hint to the first system message, or adds one at the start,
+// for a request going to a model after Apply changed it. It is added after
+// redaction, so it is never masked, and only once. It goes at the end of the
+// system message so a cached prompt prefix still matches.
+func AddHint(req oai.Object) {
+	raw, _ := req["messages"].([]any)
+	for _, m := range raw {
+		o, ok := m.(map[string]any)
+		if !ok || (oai.Str(o, "role") != "system" && oai.Str(o, "role") != "developer") {
+			continue
+		}
+		switch c := o["content"].(type) {
+		case string:
+			if !strings.Contains(c, Hint) {
+				o["content"] = strings.TrimRight(c, "\n") + "\n\n" + Hint
+			}
+			return
+		case []any:
+			for _, p := range c {
+				if po, ok := p.(map[string]any); ok && oai.Str(po, "text") == Hint {
+					return
+				}
+			}
+			o["content"] = append(c, map[string]any{"type": "text", "text": Hint})
+			return
+		}
+	}
+	req["messages"] = append([]any{map[string]any{"role": "system", "content": Hint}}, raw...)
+}
+
 var thinkingFields = []string{"reasoning_content", "reasoning", "thinking"}
 
 // walkRequest applies fn to every text the redaction scope covers: message
@@ -775,29 +811,48 @@ func Placeholder(userKey []byte, kind, value string) string {
 	return "{{" + kind + "_" + b32.EncodeToString(m.Sum(nil))[:8] + "}}"
 }
 
-var placeholderRe = regexp.MustCompile(`\{\{\s*([A-Za-z]+(?:_[A-Za-z]+)*)_([A-Za-z2-7]{8})\s*\}\}`)
+// placeholderRe also takes a placeholder the model wrote with one brace, an
+// unbalanced pair or none: only one whose hash is in the bucket is restored.
+var placeholderRe = regexp.MustCompile(`(?:\{{1,2}\s*)?([A-Za-z]+(?:_[A-Za-z]+)*)_([A-Za-z2-7]{8})(?:\s*\}{1,2})?`)
 
 func canonical(kind, hash string) string {
 	return "{{" + strings.ToUpper(kind) + "_" + strings.ToLower(hash) + "}}"
 }
 
 // RestoreText replaces placeholders in s, tolerating whitespace inside the
-// braces and changed case. escape is applied to each restored value.
+// braces, changed case and missing braces. A bare KIND_hash must stand alone
+// (not inside a longer word). escape is applied to each restored value.
 func RestoreText(s string, bucket *Bucket, escape func(string) string) (string, int) {
 	n := 0
-	out := placeholderRe.ReplaceAllStringFunc(s, func(m string) string {
-		sm := placeholderRe.FindStringSubmatch(m)
-		v, ok := bucket.Get(canonical(sm[1], sm[2]))
+	var b strings.Builder
+	last := 0
+	for _, ix := range placeholderRe.FindAllStringSubmatchIndex(s, -1) {
+		start, end := ix[0], ix[1]
+		braced := s[start] == '{' || s[end-1] == '}'
+		if !braced && (start > 0 && isWordByte(s[start-1]) || end < len(s) && isWordByte(s[end])) {
+			continue
+		}
+		v, ok := bucket.Get(canonical(s[ix[2]:ix[3]], s[ix[4]:ix[5]]))
 		if !ok {
-			return m
+			continue
 		}
 		n++
 		if escape != nil {
-			return escape(v)
+			v = escape(v)
 		}
-		return v
-	})
-	return out, n
+		b.WriteString(s[last:start])
+		b.WriteString(v)
+		last = end
+	}
+	if n == 0 {
+		return s, 0
+	}
+	b.WriteString(s[last:])
+	return b.String(), n
+}
+
+func isWordByte(c byte) bool {
+	return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
 func jsonEscape(v string) string {

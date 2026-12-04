@@ -74,6 +74,13 @@ func TestG2Redaction(t *testing.T) {
 		"function.description 与 parameters.properties.*.description 中的手机号已替换，属性名保留")
 
 	rep.Check("响应文本回填为原值", strings.Contains(r.Content(), g2Message), "客户端收到：%s", r.Content())
+	var sentReq struct {
+		Messages []struct{ Role, Content string } `json:"messages"`
+	}
+	json.Unmarshal(sent[len(sent)-1], &sentReq)
+	hint := "Values written like {{NAME_ab12cd34}} are placeholders for real values."
+	rep.Check("有脱敏时附上占位符说明，追加在原系统消息末尾、只一次", len(sentReq.Messages) == 2 && sentReq.Messages[0].Role == "system" &&
+		strings.HasPrefix(sentReq.Messages[0].Content, "你是助理。") && strings.Count(out, hint) == 1, "出站系统消息：%q", firstContent(sentReq.Messages))
 	var args map[string]string
 	jsonErr := json.Unmarshal([]byte(r.ToolArgs()), &args)
 	rep.Check("tool_calls 参数回填且仍是合法 JSON", jsonErr == nil && args["echo"] == g2Message, "arguments=%s", r.ToolArgs())
@@ -125,6 +132,24 @@ func TestG2Redaction(t *testing.T) {
 	rep.Check("工具参数里带键名的密码仍按 secret 处理", rs.Status == 400 && rs.ErrCode() == "redaction_blocked" && len(cloud.Requests()) == n0,
 		"status=%d code=%s", rs.Status, rs.ErrCode())
 
+	// the model rewrote the placeholders with one brace, or none: still restored
+	rm := g.Chat(t, g.Token, map[string]any{"model": "cloud/strong", "messages": msgs("user", g2Message+" #mangle")}, map[string]string{"X-Gatehouse-Session": "s1"})
+	rb := g.Chat(t, g.Token, map[string]any{"model": "cloud/strong", "messages": msgs("user", g2Message+" #bare")}, map[string]string{"X-Gatehouse-Session": "s1"})
+	sent = cloud.Requests()
+	var noSys struct {
+		Messages []struct{ Role, Content string } `json:"messages"`
+	}
+	json.Unmarshal(sent[len(sent)-1], &noSys)
+	rep.Check("模型把占位符写成单层括号或去掉括号也能回填", strings.Contains(rm.Content(), g2Message) && strings.Contains(rb.Content(), g2Message),
+		"单层括号：%s；无括号：%s", rm.Content(), rb.Content())
+	rep.Check("请求没有系统消息时，说明作为第一条系统消息加入", len(noSys.Messages) == 2 && noSys.Messages[0].Role == "system" &&
+		strings.HasPrefix(noSys.Messages[0].Content, hint), "出站第一条：%s %.80q", noSys.Messages[0].Role, firstContent(noSys.Messages))
+	rn := g.Chat(t, g.Token, map[string]any{"model": "cloud/strong", "messages": msgs("system", "你是助理。", "user", "PHONE_abcdefgh 是一个变量名，{{TERM_zzzzzzzz}} 也原样")}, nil)
+	sent = cloud.Requests()
+	plain := string(sent[len(sent)-1])
+	rep.Check("没有脱敏时不加说明；不在本轮映射里的形似占位符原样返回", !strings.Contains(plain, "placeholders for real values") &&
+		strings.Contains(rn.Content(), "PHONE_abcdefgh 是一个变量名，{{TERM_zzzzzzzz}} 也原样"), "客户端收到：%s", rn.Content())
+
 	// local target in audit mode: unchanged, but counted
 	r3 := g.Chat(t, g.Token, map[string]any{"model": "local/small", "messages": msgs("user", g2Message)}, nil)
 	ls := local.Requests()
@@ -153,6 +178,13 @@ func TestG2Redaction(t *testing.T) {
 		b, _ := json.Marshal(recs[0]["redaction"])
 		rep.Note("首条审计记录的 redaction 字段：\n\n```json\n%s\n```", b)
 	}
+}
+
+func firstContent(ms []struct{ Role, Content string }) string {
+	if len(ms) == 0 {
+		return ""
+	}
+	return ms[0].Content
 }
 
 func uniq(s []string) []string {

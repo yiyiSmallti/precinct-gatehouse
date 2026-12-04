@@ -676,6 +676,9 @@ func (p *Pipeline) serve(ctx context.Context, st *reqState, r *http.Request, req
 			}
 			return rerr
 		}
+		if res.Changed {
+			redact.AddHint(out)
+		}
 		if !st.written {
 			h.Set("X-Gatehouse-Model", ascii(ref))
 			h.Set("X-Gatehouse-Redaction", redactionHeader(res.Report))

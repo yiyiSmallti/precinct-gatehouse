@@ -180,6 +180,13 @@ func (f *FakeProvider) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	content := fmt.Sprintf("[%s/%s] %s", f.Name, model, user)
+	// #mangle / #bare: the model rewrites placeholders with one brace / none
+	if strings.Contains(user, "#mangle") {
+		content = strings.NewReplacer("{{", "{", "}}", "}").Replace(content)
+	}
+	if strings.Contains(user, "#bare") {
+		content = strings.NewReplacer("{{", "", "}}", "").Replace(content)
+	}
 	if isClassifier(req) {
 		content = "0"
 		if f.Classify != nil {
