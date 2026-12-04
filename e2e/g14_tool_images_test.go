@@ -116,12 +116,13 @@ func TestG14ToolImages(t *testing.T) {
 	for _, m := range upMsgs {
 		roles = append(roles, fmt.Sprint(m.(map[string]any)["role"]))
 	}
-	wantRoles := "user,assistant,tool,tool,tool,tool,tool,tool,tool,user,user"
+	wantRoles := "system,user,assistant,tool,tool,tool,tool,tool,tool,tool,user,user" // system: the placeholder hint (the request was masked)
 	rep.Check("消息顺序：7 条 tool 紧跟 assistant.tool_calls，图片在其后的一条 user 消息里",
 		strings.Join(roles, ",") == wantRoles, "roles=%s", strings.Join(roles, ","))
 	if strings.Join(roles, ",") != wantRoles {
 		t.FailNow()
 	}
+	upMsgs = upMsgs[1:] // the hint
 
 	toolText := map[string]string{}
 	toolOK := true
