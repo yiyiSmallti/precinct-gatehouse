@@ -332,6 +332,17 @@ func (g *GitHubSource) Download(ctx context.Context, outDir string) (*Downloaded
 	if err != nil {
 		return nil, err
 	}
+	if g.RequireSig {
+		// The update decision is driven by the version, so it must be authenticated
+		// too; otherwise an old, validly signed release could be replayed under a
+		// newer tag or a forged RELEASE_META (signed downgrade).
+		if !verified.VersionSigned {
+			return nil, fmt.Errorf("release %s: signature does not cover the release version (SHA256SUMS must list RELEASE_META with a version); refusing unauthenticated version while signature verification is required", rel.TagName)
+		}
+		if tag := strings.TrimSpace(rel.TagName); tag != "" && !sameReleaseVersion(tag, verified.Version) {
+			return nil, fmt.Errorf("release tag %s does not match signed RELEASE_META version %s", tag, verified.Version)
+		}
+	}
 	ver := verified.Version
 	if ver == "" {
 		ver = strings.TrimSpace(rel.TagName)
@@ -360,4 +371,15 @@ func (g *GitHubSource) Download(ctx context.Context, outDir string) (*Downloaded
 			AssetName:   tarball.Name,
 		},
 	}, nil
+}
+
+// sameReleaseVersion reports whether a release tag and a release version name the
+// same release: identical strings, or equal SemVer (e.g. "v1.2.3" vs "1.2.3").
+func sameReleaseVersion(a, b string) bool {
+	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
+	if a == b {
+		return true
+	}
+	cmp, ok := CompareVersions(a, b)
+	return ok && cmp == 0
 }

@@ -543,6 +543,12 @@ func (o *OCISource) Download(ctx context.Context, outDir string) (*DownloadedArt
 	if err != nil {
 		return nil, err
 	}
+	if o.RequireSig && !verified.VersionSigned {
+		// Same rule as the GitHub source: the version drives the update
+		// decision, so with signatures required it must be signed too, or an
+		// old signed image could pose as a newer one (signed downgrade).
+		return nil, fmt.Errorf("oci %s/%s:%s: signature does not cover the release version (SHA256SUMS must list RELEASE_META with a version); refusing unauthenticated version while signature verification is required", registry, repo, tag)
+	}
 	ver := verified.Version
 	if ver == "" || ver == "latest" {
 		short := strings.TrimPrefix(digest, "sha256:")

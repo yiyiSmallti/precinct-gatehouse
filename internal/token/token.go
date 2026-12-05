@@ -100,8 +100,12 @@ func loadOrCreateKey(path string) ([]byte, error) {
 	return k, nil
 }
 
-// Issue signs a new token. ttl == 0 issues a non-expiring token.
+// Issue signs a new token. ttl == 0 issues a non-expiring token; a negative
+// ttl is an error (it used to issue a non-expiring token too).
 func (is *Issuer) Issue(name string, ttl time.Duration, scope Scope) (string, Claims, error) {
+	if ttl < 0 {
+		return "", Claims{}, fmt.Errorf("ttl must not be negative (got %s)", ttl)
+	}
 	if scope.DataClass == "" {
 		scope.DataClass = "internal"
 	}
