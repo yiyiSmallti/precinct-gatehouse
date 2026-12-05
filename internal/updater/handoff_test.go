@@ -160,11 +160,15 @@ func runHandoffHelper(cfgPath string) {
 	}
 
 	dataSrv := &http.Server{Handler: dataMux}
-	go func() { _ = dataSrv.Serve(dataLn) }()
+	dataDrain, dataServeLn := NewHandoffDrainer(dataSrv, dataLn)
+	go func() { _ = dataSrv.Serve(dataServeLn) }()
 	var admSrv *http.Server
+	var admDrain *HandoffDrainer
 	if admLn != nil {
 		admSrv = &http.Server{Handler: admMux}
-		go func() { _ = admSrv.Serve(admLn) }()
+		var admServeLn net.Listener
+		admDrain, admServeLn = NewHandoffDrainer(admSrv, admLn)
+		go func() { _ = admSrv.Serve(admServeLn) }()
 	}
 	_ = hc.SendEvent(HandoffEvent{Event: "activated"})
 	closeProbes()
@@ -200,10 +204,10 @@ func runHandoffHelper(cfgPath string) {
 			switch cmd.Cmd {
 			case "drain":
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				if admSrv != nil {
-					_ = admSrv.Shutdown(ctx)
+				if admDrain != nil {
+					_ = admDrain.Drain(ctx)
 				}
-				_ = dataSrv.Shutdown(ctx)
+				_ = dataDrain.Drain(ctx)
 				cancel()
 				_ = os.WriteFile(filepath.Join(home, fmt.Sprintf("drained_%s_%d", ver, os.Getpid())), []byte("ok"), 0o644)
 				return
@@ -372,6 +376,24 @@ func TestSupervisorZeroDowntimeHandoffUpgrade(t *testing.T) {
 		}
 	}()
 
+	// waitTraffic waits until the hammer has completed at least n requests, so
+	// that the count checked below does not depend on how fast the handoff is.
+	waitTraffic := func(n int64) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for reqCount.Load() < n {
+			if v := hammerErr.Load(); v != nil {
+				t.Fatalf("zero-downtime check failed: %v (completed=%d)", v, reqCount.Load())
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("hammer completed only %d of %d requests", reqCount.Load(), n)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	// Some traffic before the upgrade starts.
+	waitTraffic(5)
+
 	// Atomically switch symlink to v2, write .update_pending, and trigger handoff restart in v1.
 	tmpLink := st.BinLink() + ".tmp"
 	if err := os.Symlink(filepath.Join("..", "releases", "v2", "gatehouse"), tmpLink); err != nil {
@@ -395,6 +417,8 @@ func TestSupervisorZeroDowntimeHandoffUpgrade(t *testing.T) {
 	if pidV2 == pidV1 {
 		t.Fatalf("expected new PID for v2, still saw %d", pidV1)
 	}
+	// And some after v2 took over, before the hammer stops.
+	waitTraffic(reqCount.Load() + 5)
 
 	// Now release slow request held inside draining v1, and confirm it finishes cleanly!
 	if err := os.WriteFile(filepath.Join(home, "release_slow"), []byte("1"), 0o644); err != nil {
