@@ -10,9 +10,11 @@ const maxWrapLine = 1024
 // `data:image/<subtype>;base64,<payload>` URI in s whose base64 payload is at
 // least minPayload bytes long. With allowWrap, a payload wrapped into lines
 // of equal length (LF or CRLF) is one span. A line break only continues the
-// payload after a full, unpadded line, and a wrapped payload must decode to
-// whole quanta, so text after the image (for example a phone number on the
-// next line) never joins the span.
+// payload after a full, unpadded line, a wrapped payload must decode to whole
+// quanta, and its last line is part of the span only when it is padded: an
+// unpadded last line looks the same as base64-alphabet text on the next line
+// (a phone, card or ID number, a token), so it is left outside the span and
+// redaction still sees whatever follows the image.
 //
 // It is a hand-written scanner rather than a regexp so that a multi-megabyte
 // string costs one strings.Index pass plus one byte walk per URI.
@@ -45,7 +47,8 @@ func DataImageSpans(s string, minPayload int, allowWrap bool) [][2]int {
 }
 
 // scanBase64 reads a base64 payload starting at p and returns its end and
-// its length without line breaks.
+// its length without line breaks. When the last line of a wrapped payload is
+// left out of the span (see DataImageSpans), the length still counts it.
 func scanBase64(s string, p int, allowWrap bool) (end, payload int) {
 	lineLen := 0 // length of the first line once a wrap is seen
 	seg, padded := 0, false
@@ -89,9 +92,19 @@ func scanBase64(s string, p int, allowWrap bool) (end, payload int) {
 		seg = 0
 		p += brk
 	}
-	if lineLen > 0 && payload%4 != 0 {
-		// the last "line" is not base64 that completes the image
-		return lineEnd, linePayload
+	if lineLen > 0 && (payload%4 != 0 || !padded || seg > lineLen) {
+		// After a wrap, an unpadded last line cannot be told apart from a
+		// base64-alphabet word on the line after the image (a card or ID
+		// number, a token). Leave it out of the span so redaction scans it;
+		// at worst a few hundred base64 bytes of the image get scanned too.
+		// A padded last line no longer than the others is the image's end.
+		// The size check still counts a last line that could be the image's
+		// (whole quanta, no longer than the others), so trimming it never
+		// makes a large image too small to skip.
+		if payload%4 != 0 || seg > lineLen {
+			return lineEnd, linePayload
+		}
+		return lineEnd, payload
 	}
 	return end, payload
 }
