@@ -253,6 +253,9 @@ func serve(args []string) error {
 		ln     net.Listener
 		admLn  net.Listener
 		admSrv *http.Server
+		// Set only in handoff mode, where the listeners are shared with the
+		// next worker and a drain must not drop accepted requests.
+		dataDrain, admDrain *updater.HandoffDrainer
 	)
 	errc := make(chan error, 1)
 
@@ -333,13 +336,17 @@ func serve(args []string) error {
 					}
 					if adm != nil {
 						admSrv = &http.Server{Addr: cfg.Admin.Listen, Handler: adm, ReadHeaderTimeout: 10 * time.Second}
+						var admServeLn net.Listener
+						admDrain, admServeLn = updater.NewHandoffDrainer(admSrv, admLn)
 						go func() {
-							if err := admSrv.Serve(admLn); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+							if err := admSrv.Serve(admServeLn); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 								log.Error("admin server failed", "err", err)
 							}
 						}()
 					}
-					go func() { errc <- srv.HTTP.Serve(ln) }()
+					var serveLn net.Listener
+					dataDrain, serveLn = updater.NewHandoffDrainer(srv.HTTP, ln)
+					go func() { errc <- srv.HTTP.Serve(serveLn) }()
 					runtime.Gosched()
 					select {
 					case err := <-errc:
@@ -475,12 +482,19 @@ loop:
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				_ = admSrv.Shutdown(ctx)
+				if admDrain != nil {
+					_ = admDrain.Drain(ctx)
+				} else {
+					_ = admSrv.Shutdown(ctx)
+				}
 			}()
 		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if dataDrain != nil {
+				_ = dataDrain.Drain(ctx)
+			}
 			srv.ShutdownHandoff(ctx)
 		}()
 		wg.Wait()
