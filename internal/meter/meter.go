@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"sync"
 	"time"
+
+	"github.com/yiyiSmallti/precinct-gatehouse/internal/store"
 )
 
 // Record is one metered upstream call. It never contains prompt or response text.
@@ -34,10 +36,38 @@ type Meter struct {
 	db        *sql.DB
 	mu        sync.Mutex
 	exporters []Exporter
+
+	// per-request writes, prepared once (see SetWriteDB)
+	insUsage, insRequest, pruneRequest *store.Stmt
+	tokensUsed                         *store.Stmt
 }
 
 // New wraps an opened database.
-func New(db *sql.DB) *Meter { return &Meter{db: db} }
+func New(db *sql.DB) *Meter {
+	m := &Meter{db: db, tokensUsed: store.NewStmt(db, `SELECT SUM(prompt_tokens+completion_tokens) FROM usage WHERE token_id=?`)}
+	m.setWriter(db)
+	return m
+}
+
+// SetWriteDB sends the per-request writes (usage, request_log, pruning)
+// through w, e.g. a store.OpenRelaxed handle on the same database. Reads keep
+// using the database New was given. Call before the meter is used.
+func (m *Meter) SetWriteDB(w *sql.DB) { m.setWriter(w) }
+
+func (m *Meter) setWriter(w *sql.DB) {
+	m.insUsage = store.NewStmt(w, insertUsageSQL)
+	m.insRequest = store.NewStmt(w, insertRequestSQL)
+	m.pruneRequest = store.NewStmt(w, `DELETE FROM request_log WHERE ts < ?`)
+}
+
+const insertUsageSQL = `INSERT INTO usage(request_id,ts,day,token_id,token_name,requested_model,model,target,prompt_tokens,completion_tokens,cached_tokens,cost,status,latency_ms)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+
+const insertRequestSQL = `INSERT INTO request_log(
+		request_id,ts,day,key_id,key_name,protocol,client_ip,requested_model,model,
+		status,error_code,stream,prompt_tokens,completion_tokens,cached_tokens,latency_ms,ttft_ms,body_read_ms,request_bytes,admitted,
+		redaction_mode,redaction_count,route_backend,route_reason)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
 
 // AddExporter registers an exporter.
 func (m *Meter) AddExporter(e Exporter) { m.exporters = append(m.exporters, e) }
@@ -45,8 +75,7 @@ func (m *Meter) AddExporter(e Exporter) { m.exporters = append(m.exporters, e) }
 // Add stores a record and forwards it to exporters.
 func (m *Meter) Add(r Record) error {
 	m.mu.Lock()
-	_, err := m.db.Exec(`INSERT INTO usage(request_id,ts,day,token_id,token_name,requested_model,model,target,prompt_tokens,completion_tokens,cached_tokens,cost,status,latency_ms)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	_, err := m.insUsage.Exec(
 		r.RequestID, r.Time.Unix(), r.Time.Local().Format("2006-01-02"), r.TokenID, r.TokenName, r.RequestedModel, r.Model, r.Target,
 		r.PromptTokens, r.CompletionTokens, r.CachedTokens, r.Cost, r.Status, r.Latency.Milliseconds())
 	m.mu.Unlock()
@@ -62,7 +91,7 @@ func (m *Meter) Add(r Record) error {
 // TokensUsed returns the total tokens attributed to a token id.
 func (m *Meter) TokensUsed(tokenID string) (int64, error) {
 	var n sql.NullInt64
-	err := m.db.QueryRow(`SELECT SUM(prompt_tokens+completion_tokens) FROM usage WHERE token_id=?`, tokenID).Scan(&n)
+	err := m.tokensUsed.QueryRow(tokenID).Scan(&n)
 	return n.Int64, err
 }
 
@@ -137,11 +166,7 @@ func (m *Meter) LogRequest(e RequestLogEntry) error {
 		admitted = 1
 	}
 	m.mu.Lock()
-	_, err := m.db.Exec(`INSERT INTO request_log(
-		request_id,ts,day,key_id,key_name,protocol,client_ip,requested_model,model,
-		status,error_code,stream,prompt_tokens,completion_tokens,cached_tokens,latency_ms,ttft_ms,body_read_ms,request_bytes,admitted,
-		redaction_mode,redaction_count,route_backend,route_reason)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	_, err := m.insRequest.Exec(
 		e.RequestID, e.Time.Unix(), e.Time.Local().Format("2006-01-02"), e.KeyID, e.KeyName,
 		e.Protocol, e.ClientIP, e.RequestedModel, e.Model,
 		e.Status, e.ErrorCode, stream, e.PromptTokens, e.CompletionTokens, e.CachedTokens,
@@ -157,7 +182,7 @@ func (m *Meter) PruneRequestLog(days int, now time.Time) error {
 	}
 	cutoff := now.Add(-time.Duration(days) * 24 * time.Hour).Unix()
 	m.mu.Lock()
-	_, err := m.db.Exec(`DELETE FROM request_log WHERE ts < ?`, cutoff)
+	_, err := m.pruneRequest.Exec(cutoff)
 	m.mu.Unlock()
 	return err
 }

@@ -119,16 +119,26 @@ func New(cfg *config.Config, version string, log *slog.Logger) (*Server, error) 
 		}
 	}()
 
+	// per-request telemetry writes go through a second handle that does not
+	// fsync every commit (see store.OpenRelaxed)
+	wdb, err := store.OpenRelaxed(cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
+	s.closers = append(s.closers, func() { wdb.Close() })
+
 	keyStore := keys.NewStore(db)
 	s.Keys = keyStore
 	s.closers = append(s.closers, keyStore.Close)
 	limiter := limit.New(db)
+	limiter.SetWriteDB(wdb)
 	s.Limiter = limiter
 	issuer, err := token.NewIssuer(cfg.DataDir, db)
 	if err != nil {
 		return nil, err
 	}
 	m := meter.New(db)
+	m.SetWriteDB(wdb)
 	if cfg.Meter.OTLP != nil {
 		o, err := meter.NewOTLP(cfg.Meter.OTLP, version)
 		if err != nil {
