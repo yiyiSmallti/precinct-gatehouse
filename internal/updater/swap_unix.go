@@ -32,11 +32,3 @@ func currentLinkVersion(binLink string) string {
 	}
 	return filepath.Base(filepath.Dir(target))
 }
-
-func isSymlinkPath(p string) bool {
-	fi, err := os.Lstat(p)
-	if err != nil {
-		return false
-	}
-	return fi.Mode()&os.ModeSymlink != 0
-}

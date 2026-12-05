@@ -83,17 +83,6 @@ func (p *Pipeline) SetDraining(draining bool) {
 	p.admitMu.Unlock()
 }
 
-// IsDraining reports whether new data-plane requests are currently rejected.
-func (p *Pipeline) IsDraining() bool {
-	if p == nil {
-		return false
-	}
-	p.admitMu.Lock()
-	d := p.draining
-	p.admitMu.Unlock()
-	return d
-}
-
 func (p *Pipeline) tryAdmit() bool {
 	p.admitMu.Lock()
 	if p.draining {

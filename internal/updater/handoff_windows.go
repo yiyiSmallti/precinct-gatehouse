@@ -18,9 +18,8 @@ func listenHandoffSocket(string) (*handoffSocket, error) {
 	return nil, errors.New("socket handoff is unsupported on windows")
 }
 
-func (*handoffSocket) Addr() string      { return "" }
-func (*handoffSocket) BoundAddr() string { return "" }
-func (*handoffSocket) Close() error      { return nil }
+func (*handoffSocket) Addr() string { return "" }
+func (*handoffSocket) Close() error { return nil }
 
 func isAddrInUse(error) bool { return false }
 

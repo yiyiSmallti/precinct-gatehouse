@@ -52,7 +52,3 @@ func atomicSwapBinary(binLink, _, absTarget string) error {
 func currentLinkVersion(_ string) string {
 	return ""
 }
-
-func isSymlinkPath(_ string) bool {
-	return false
-}

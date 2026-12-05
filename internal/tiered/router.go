@@ -1466,19 +1466,6 @@ func clampMaxTokensForBackend(body []byte, estInput int, maxOut int, maxCtx int,
 	return out, safeCap
 }
 
-func (r *Router) pickHighestHealthyBackend() *BackendState {
-	backends := r.getBackends()
-	if len(backends) == 0 {
-		return nil
-	}
-	for i := len(backends) - 1; i >= 0; i-- {
-		if backends[i].healthy.Load() {
-			return backends[i]
-		}
-	}
-	return backends[len(backends)-1]
-}
-
 func (r *Router) recordShadow(predictedID, predictedReason, actualID, actualReason string, an *RequestAnalysis) {
 	if an == nil {
 		return

@@ -91,13 +91,6 @@ func (s *handoffSocket) Addr() string {
 	return s.addr
 }
 
-func (s *handoffSocket) BoundAddr() string {
-	if s == nil || s.ln == nil {
-		return ""
-	}
-	return s.ln.Addr().String()
-}
-
 func (s *handoffSocket) Close() error {
 	if s == nil || s.ln == nil {
 		return nil
