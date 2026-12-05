@@ -72,8 +72,11 @@ const insertRequestSQL = `INSERT INTO request_log(
 // AddExporter registers an exporter.
 func (m *Meter) AddExporter(e Exporter) { m.exporters = append(m.exporters, e) }
 
-// Add stores a record and forwards it to exporters.
+// Add stores a record and forwards it to exporters. Negative token counts
+// and costs are stored as 0, so TokensUsed never goes down.
 func (m *Meter) Add(r Record) error {
+	r.PromptTokens, r.CompletionTokens, r.CachedTokens = max(r.PromptTokens, 0), max(r.CompletionTokens, 0), max(r.CachedTokens, 0)
+	r.Cost = max(r.Cost, 0)
 	m.mu.Lock()
 	_, err := m.insUsage.Exec(
 		r.RequestID, r.Time.Unix(), r.Time.Local().Format("2006-01-02"), r.TokenID, r.TokenName, r.RequestedModel, r.Model, r.Target,

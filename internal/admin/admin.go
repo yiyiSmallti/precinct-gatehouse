@@ -229,6 +229,15 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	// Re-check the lockout and evaluate the credentials while holding this IP's
+	// attempt lock, so check, evaluation and recordFail are atomic per IP.
+	unlock := s.auth.lockAttempts(ip)
+	defer unlock()
+	now = time.Now()
+	if s.auth.isLocked(ip, now) {
+		writeJSONError(w, http.StatusTooManyRequests, "too many failed login attempts")
+		return
+	}
 	storedUser, errU := getSetting(s.deps.DB, "admin_user")
 	storedPass, errP := getSetting(s.deps.DB, "admin_pass")
 	if errU != nil || errP != nil || storedPass == "" {

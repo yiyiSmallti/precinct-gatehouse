@@ -171,6 +171,7 @@ func (d *Detector) Detect(text string) []Finding {
 			merge()
 		}
 	}
+	out = detectNumbers(text, out)
 	sortFindings(out)
 	return out
 }
@@ -213,13 +214,22 @@ func isAlnumAt(t string, i int, before bool) bool {
 func Normalize(kind, v string) string {
 	switch kind {
 	case Phone, BankCard:
+		// digits in any script count as their ASCII form and separators are
+		// dropped; anything else is kept, so two values a detector plugin
+		// reports in a form without ASCII digits (１３８…, 一三八…) never
+		// normalise to the same (empty) string
+		digits := true
 		v = strings.Map(func(r rune) rune {
-			if r >= '0' && r <= '9' {
-				return r
+			if d, ok := FoldDigit(r); ok {
+				return d
 			}
-			return -1
+			if numberSeparator(r) {
+				return -1
+			}
+			digits = false
+			return r
 		}, v)
-		if kind == Phone && len(v) == 13 && strings.HasPrefix(v, "86") {
+		if kind == Phone && digits && len(v) == 13 && strings.HasPrefix(v, "86") {
 			v = v[2:]
 		}
 		return v
@@ -247,7 +257,7 @@ func idCardOK(v string) bool {
 
 func bankOK(v string) bool {
 	n := Normalize(BankCard, v)
-	if len(n) < 13 || len(n) > 19 {
+	if len(n) < 13 || len(n) > 19 || strings.IndexFunc(n, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
 		return false
 	}
 	if !strings.ContainsAny(n[:1], "3456") && !strings.HasPrefix(n, "62") {

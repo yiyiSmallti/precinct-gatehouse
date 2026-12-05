@@ -16,6 +16,7 @@ import (
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -361,6 +362,10 @@ func (e *Engine) detectSegment(ctx context.Context, text string, run *detectRun)
 		}
 		fs, err := e.detectExternal(ctx, d, text)
 		if err != nil {
+			// what goes on into alerts, audit records and the 503 message
+			// names the failure, not the plugin's own text, which may echo
+			// the request
+			err = detectorFailure(err)
 			if e.cfg.Sources[name].OnError == OnErrorRulesOnly {
 				run.degrade(name, err)
 				continue
@@ -395,14 +400,42 @@ func (e *Engine) detectSegment(ctx context.Context, text string, run *detectRun)
 	return out, nil
 }
 
+// DetectorError is a detector failure whose text holds no request content,
+// so it may be audited as is. A detector plugin's other errors are reported
+// only as a generic failure (or a timeout), since a plugin's message may
+// echo the text it was given.
+type DetectorError struct {
+	Reason string
+}
+
+func (e *DetectorError) Error() string { return e.Reason }
+
+// detectorFailure returns a DetectorError for err.
+func detectorFailure(err error) error {
+	var de *DetectorError
+	switch {
+	case errors.As(err, &de):
+		return de
+	case errors.Is(err, context.DeadlineExceeded):
+		return &DetectorError{Reason: "timed out"}
+	case errors.Is(err, context.Canceled):
+		return &DetectorError{Reason: "canceled"}
+	}
+	return &DetectorError{Reason: "detector failed (error text withheld: it may echo the request)"}
+}
+
 // detectExternal calls one detector plugin, through the result cache.
 func (e *Engine) detectExternal(ctx context.Context, d ExternalDetector, text string) ([]Finding, error) {
 	name := d.Name()
 	var key [32]byte
+	cached := false
 	if e.Cache != nil {
-		key = e.Cache.key(name, text)
-		if fs, ok := e.Cache.get(key); ok {
-			return fs, nil
+		var src string
+		if src, cached = e.Cache.source(d); cached {
+			key = e.Cache.key(src, text)
+			if fs, ok := e.Cache.get(key); ok {
+				return fs, nil
+			}
 		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, e.cfg.Sources[name].Timeout.D(DefaultDetectTimeout))
@@ -411,7 +444,7 @@ func (e *Engine) detectExternal(ctx context.Context, d ExternalDetector, text st
 	if err != nil {
 		return nil, err
 	}
-	if e.Cache != nil {
+	if cached {
 		e.Cache.put(key, fs)
 	}
 	return fs, nil
@@ -557,6 +590,15 @@ func (e *Engine) Apply(ctx context.Context, req oai.Object, mode string, userKey
 	if err := walkRequest(req, processKeep); err != nil {
 		return res, err
 	}
+	// thinking text in history (reasoning_content; Anthropic thinking blocks
+	// and Responses reasoning items arrive here too): first replace values
+	// already masked elsewhere, so a value a detector only recognised in its
+	// original context gets the same placeholder here, then detect on it like
+	// any other text. The adapters drop thinking signatures, so rewriting the
+	// text invalidates nothing.
+	if err := redactThinking(req, masked, processKeep); err != nil {
+		return res, err
+	}
 	if inlineImage || oai.HasImage(req) {
 		if act := e.action("image", mode); act != "keep" && mode != ModeAudit {
 			res.Report.Counts["image"]++
@@ -571,24 +613,6 @@ func (e *Engine) Apply(ctx context.Context, req oai.Object, mode string, userKey
 	if len(blocked) > 0 {
 		res.Report.Blocked = true
 		return res, &Error{Status: http.StatusBadRequest, Code: "redaction_blocked", Msg: "request blocked by redaction policy: " + strings.Join(dedup(blocked), ", ")}
-	}
-	// thinking text in history: only replace values already masked elsewhere
-	if len(masked) > 0 {
-		vals := make([]string, 0, len(masked))
-		for v := range masked {
-			vals = append(vals, v)
-		}
-		sort.Slice(vals, func(i, j int) bool { return len(vals[i]) > len(vals[j]) })
-		for _, m := range oai.Messages(req) {
-			for _, k := range thinkingFields {
-				if s, ok := m[k].(string); ok && s != "" {
-					for _, v := range vals {
-						s = strings.ReplaceAll(s, v, masked[v])
-					}
-					m[k] = s
-				}
-			}
-		}
 	}
 	return res, nil
 }
@@ -631,13 +655,67 @@ func AddHint(req oai.Object) {
 
 var thinkingFields = []string{"reasoning_content", "reasoning", "thinking"}
 
+// redactThinking rewrites the thinking fields of every message: values in
+// `masked` (value -> placeholder) are replaced first, then fn runs on the
+// result.
+func redactThinking(req oai.Object, masked map[string]string, fn func(string, int) (string, error)) error {
+	vals := make([]string, 0, len(masked))
+	for v := range masked {
+		vals = append(vals, v)
+	}
+	sort.Slice(vals, func(i, j int) bool { return len(vals[i]) > len(vals[j]) })
+	known := map[string]string{}
+	for _, v := range vals {
+		known[v] = masked[v]
+	}
+	for _, m := range oai.Messages(req) {
+		for _, k := range thinkingFields {
+			s, ok := m[k].(string)
+			if !ok || s == "" {
+				continue
+			}
+			for _, v := range vals {
+				s = strings.ReplaceAll(s, v, known[v])
+			}
+			out, err := fn(s, 0)
+			if err != nil {
+				return err
+			}
+			m[k] = out
+		}
+	}
+	return nil
+}
+
 // walkRequest applies fn to every text the redaction scope covers: message
-// text (system, user, assistant history, tool results), tool-call arguments in
-// history, and tool descriptions. Model ids, message ids, tool names and image
-// data are left alone.
+// text (system, user, assistant history, tool results) whatever the shape of
+// the message or content part, message names, tool-call arguments in
+// history, tool descriptions, the end-user id (`user`) and the
+// response_format schema. Model ids, message ids, tool names and image data
+// are left alone.
 func walkRequest(req oai.Object, fnKeep func(string, int) (string, error)) error {
 	fn := func(s string) (string, error) { return fnKeep(s, 0) }
+	if raw, ok := req["messages"].([]any); ok {
+		// a message that is not an object is not valid, but it is still sent
+		for i, m := range raw {
+			if _, ok := m.(map[string]any); ok {
+				continue
+			}
+			out, err := redactValues(m, fn)
+			if err != nil {
+				return err
+			}
+			raw[i] = out
+		}
+	}
 	for _, m := range oai.Messages(req) {
+		if name, ok := m["name"].(string); ok && name != "" {
+			s, err := fn(name)
+			if err != nil {
+				return err
+			}
+			m["name"] = s
+		}
 		switch c := m["content"].(type) {
 		case string:
 			s, err := fn(c)
@@ -646,17 +724,39 @@ func walkRequest(req oai.Object, fnKeep func(string, int) (string, error)) error
 			}
 			m["content"] = s
 		case []any:
-			for _, p := range c {
+			for i, p := range c {
 				po, ok := p.(map[string]any)
-				if !ok || oai.Str(po, "type") != "text" {
+				if !ok {
+					// a bare string (or other non-object) part
+					out, err := redactValues(p, fn)
+					if err != nil {
+						return err
+					}
+					c[i] = out
 					continue
 				}
-				s, err := fn(oai.Str(po, "text"))
-				if err != nil {
-					return err
+				// text, input_text, output_text, refusal...: every readable
+				// field of a part, whatever its type; image and file data
+				// live in other fields
+				for _, k := range []string{"text", "refusal"} {
+					t, ok := po[k].(string)
+					if !ok {
+						continue
+					}
+					s, err := fn(t)
+					if err != nil {
+						return err
+					}
+					po[k] = s
 				}
-				po["text"] = s
 			}
+		}
+		if r, ok := m["refusal"].(string); ok && r != "" {
+			s, err := fn(r)
+			if err != nil {
+				return err
+			}
+			m["refusal"] = s
 		}
 		if tcs, ok := m["tool_calls"].([]any); ok {
 			for _, tc := range tcs {
@@ -696,6 +796,29 @@ func walkRequest(req oai.Object, fnKeep func(string, int) (string, error)) error
 				if err := redactSchemaText(params, fn); err != nil {
 					return err
 				}
+			}
+		}
+	}
+	// the end-user id (Anthropic metadata.user_id and Responses user arrive here)
+	if u, ok := req["user"].(string); ok && u != "" {
+		s, err := fn(u)
+		if err != nil {
+			return err
+		}
+		req["user"] = s
+	}
+	// structured output schema (Responses text.format arrives here)
+	if rf, ok := req["response_format"].(map[string]any); ok {
+		if js, ok := rf["json_schema"].(map[string]any); ok {
+			if d, ok := js["description"].(string); ok {
+				s, err := fn(d)
+				if err != nil {
+					return err
+				}
+				js["description"] = s
+			}
+			if err := redactSchemaText(js["schema"], fn); err != nil {
+				return err
 			}
 		}
 	}
@@ -794,7 +917,14 @@ func redactJSONText(s string, fnKeep func(string, int) (string, error)) (string,
 			changed = true
 			return out, nil
 		case map[string]any:
-			for k, e := range t {
+			keys := make([]string, 0, len(t))
+			for k := range t {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				e := t[k]
+				done := false
 				if sv, ok := e.(string); ok {
 					// detect with the key in front so contextual rules
 					// ("password": ...) still see the field name
@@ -808,14 +938,27 @@ func redactJSONText(s string, fnKeep func(string, int) (string, error)) (string,
 							changed = true
 						}
 						t[k] = rest
-						continue
+						done = true
 					}
 				}
-				nv, err := walk(e)
+				if !done {
+					nv, err := walk(e)
+					if err != nil {
+						return nil, err
+					}
+					t[k] = nv
+				}
+				// the key itself is data too ({"13800138000": "张三"})
+				nk, err := fn(k)
 				if err != nil {
 					return nil, err
 				}
-				t[k] = nv
+				if nk != k {
+					changed = true
+					// keys whose values share a placeholder share an entry
+					t[nk] = t[k]
+					delete(t, k)
+				}
 			}
 		case []any:
 			for i, e := range t {
@@ -837,16 +980,55 @@ func redactJSONText(s string, fnKeep func(string, int) (string, error)) (string,
 
 var b32 = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
 
-// Placeholder returns {{KIND_hash8}} for a value.
+// Placeholder returns {{KIND_hash8}} for a value. KIND is the kind as
+// placeholderKind writes it; the hash covers the kind as given.
 func Placeholder(userKey []byte, kind, value string) string {
 	m := hmac.New(sha256.New, userKey)
 	m.Write([]byte(kind + "\x00" + rules.Normalize(kind, value)))
-	return "{{" + kind + "_" + b32.EncodeToString(m.Sum(nil))[:8] + "}}"
+	return "{{" + placeholderKind(kind) + "_" + b32.EncodeToString(m.Sum(nil))[:8] + "}}"
+}
+
+var placeholderKindRe = regexp.MustCompile(`^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$`)
+
+// placeholderKind writes a kind the way RestoreText reads it back: upper-case
+// ASCII letters and digits in words joined by single underscores, starting
+// with a letter. Built-in kinds are already so; a detector plugin's kind
+// ("person", "Person", "ADDR2", "人名") is upper-cased, other characters
+// become word breaks, and a kind with no ASCII letter or digit is written
+// PII. Kinds written alike still get different hashes.
+func placeholderKind(kind string) string {
+	if placeholderKindRe.MatchString(kind) {
+		return kind
+	}
+	var b strings.Builder
+	brk := false
+	for _, r := range kind {
+		if r >= 'a' && r <= 'z' {
+			r -= 'a' - 'A'
+		}
+		if r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
+			if brk && b.Len() > 0 {
+				b.WriteByte('_')
+			}
+			brk = false
+			b.WriteRune(r)
+			continue
+		}
+		brk = true
+	}
+	k := b.String()
+	switch {
+	case k == "":
+		return "PII"
+	case k[0] >= '0' && k[0] <= '9':
+		return "K" + k
+	}
+	return k
 }
 
 // placeholderRe also takes a placeholder the model wrote with one brace, an
 // unbalanced pair or none: only one whose hash is in the bucket is restored.
-var placeholderRe = regexp.MustCompile(`(?:\{{1,2}\s*)?([A-Za-z]+(?:_[A-Za-z]+)*)_([A-Za-z2-7]{8})(?:\s*\}{1,2})?`)
+var placeholderRe = regexp.MustCompile(`(?:\{{1,2}\s*)?([A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*)_([A-Za-z2-7]{8})(?:\s*\}{1,2})?`)
 
 func canonical(kind, hash string) string {
 	return "{{" + strings.ToUpper(kind) + "_" + strings.ToLower(hash) + "}}"

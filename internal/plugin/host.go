@@ -5,18 +5,20 @@ package plugin
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"math"
 	"os/exec"
 	"reflect"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	"github.com/hashicorp/go-hclog"
 	goplugin "github.com/hashicorp/go-plugin"
+	"google.golang.org/grpc/status"
 
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/config"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/redact"
@@ -151,6 +153,8 @@ type Started struct {
 	log  *slog.Logger
 	stop chan struct{}
 
+	gen uint64 // unique per supervised instance (DetectCache identity)
+
 	mu       sync.RWMutex
 	client   *goplugin.Client // nil while restarting
 	impl     any              // sdk.AuthPolicy, sdk.AuditSink, *sdk.ProviderClient, sdk.Hooks or sdk.Detector
@@ -236,7 +240,7 @@ func (h *Host) StartKind(cfg *config.Config, kind string, log *slog.Logger) (plu
 // supervise starts pc once synchronously, then hands it to a supervisor
 // goroutine that restarts the process whenever it exits.
 func (h *Host) supervise(pc config.Plugin, log *slog.Logger) *Started {
-	s := &Started{Name: pc.Name, Kind: pc.Kind, pc: pc, log: log, stop: make(chan struct{}), state: StateRestarting}
+	s := &Started{Name: pc.Name, Kind: pc.Kind, pc: pc, log: log, stop: make(chan struct{}), state: StateRestarting, gen: startedGen.Add(1)}
 	raw, c, err := h.launch(pc)
 	if err != nil {
 		s.lastErr = err.Error()
@@ -455,6 +459,19 @@ func (d *detector) Name() string { return d.s.Name }
 // Exited reports whether the detector subprocess is not running right now.
 func (d *detector) Exited() bool { return d.s.Exited() }
 
+// startedGen numbers supervised plugin instances.
+var startedGen atomic.Uint64
+
+// CacheID identifies the plugin for the detector result cache: the same
+// supervised instance (kept across a reload with an unchanged configuration)
+// and the same process. A plugin started anew on reload, or a process
+// restarted after a crash (possibly from a replaced binary), gets a new one.
+func (d *detector) CacheID() string {
+	d.s.mu.RLock()
+	defer d.s.mu.RUnlock()
+	return strconv.FormatUint(d.s.gen, 10) + "." + strconv.Itoa(d.s.restarts)
+}
+
 // Detect calls the plugin and converts code point offsets to byte offsets.
 // A plugin whose process is not running is an error (the engine fails closed
 // or, with on_error: rules_only, goes on without it). The engine sets the
@@ -462,11 +479,16 @@ func (d *detector) Exited() bool { return d.s.Exited() }
 func (d *detector) Detect(ctx context.Context, text string) ([]redact.Finding, error) {
 	raw, ok := d.s.Impl()
 	if !ok {
-		return nil, fmt.Errorf("plugin process not running")
+		return nil, &redact.DetectorError{Reason: "plugin process not running"}
 	}
 	fs, err := raw.(sdk.Detector).Detect(ctx, text, "", nil)
 	if err != nil {
-		return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// only the status code: plugin error text may echo the request
+		st, _ := status.FromError(err)
+		return nil, &redact.DetectorError{Reason: "plugin error: " + st.Code().String()}
 	}
 	// rune index -> byte offset
 	idx := make([]int, 0, utf8.RuneCountInString(text)+1)

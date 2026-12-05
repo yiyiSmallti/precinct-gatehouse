@@ -42,6 +42,11 @@ type VerifiedArtifact struct {
 	Meta         *ReleaseMeta
 	SigPath      string
 	Signed       bool
+	// VersionSigned reports that the Ed25519 signature also authenticates Version:
+	// the signed SHA256SUMS lists RELEASE_META, whose hash matched, and RELEASE_META
+	// carries a non-empty version. Legacy releases (SHA256SUMS covering only the
+	// binary) verify with Signed=true but VersionSigned=false.
+	VersionSigned bool
 }
 
 // GenerateKeypair generates a fresh Ed25519 keypair encoded with the "ed25519:" prefix.
@@ -176,6 +181,8 @@ func ParseSHA256SUMS(data []byte) map[string]string {
 
 // VerifyExtractedArtifact validates binary SHA-256 against SHA256SUMS and RELEASE_META,
 // and verifies SIGNATURE over SHA256SUMS when public key / requirement are configured.
+// When SHA256SUMS also lists RELEASE_META, its hash is checked as well, so a valid
+// signature then authenticates the release version (see VerifiedArtifact.VersionSigned).
 func VerifyExtractedArtifact(found map[string]string, binaryName string, pub ed25519.PublicKey, requireSig bool) (VerifiedArtifact, error) {
 	if requireSig && len(pub) != ed25519.PublicKeySize {
 		return VerifiedArtifact{}, errors.New("signature verification required, but no valid public_key is configured")
@@ -225,10 +232,18 @@ func VerifyExtractedArtifact(found map[string]string, binaryName string, pub ed2
 		if err := json.Unmarshal(rawMeta, &m); err != nil {
 			return VerifiedArtifact{}, fmt.Errorf("parse RELEASE_META: %w", err)
 		}
+		if metaSHA := sums["RELEASE_META"]; metaSHA != "" {
+			gotMetaSHA := sha256.Sum256(rawMeta)
+			if got := hex.EncodeToString(gotMetaSHA[:]); got != metaSHA {
+				return VerifiedArtifact{}, fmt.Errorf("RELEASE_META SHA256 mismatch against SHA256SUMS: expected %s, got %s", metaSHA, got)
+			}
+		}
 		if m.BinarySHA256 != "" && !strings.EqualFold(m.BinarySHA256, actualSHA) {
 			return VerifiedArtifact{}, fmt.Errorf("binary SHA256 mismatch against RELEASE_META: expected %s, got %s", strings.ToLower(m.BinarySHA256), actualSHA)
 		}
 		meta = &m
+	} else if sums["RELEASE_META"] != "" {
+		return VerifiedArtifact{}, errors.New("artifact missing RELEASE_META listed in SHA256SUMS")
 	}
 
 	sigPath := found["SIGNATURE"]
@@ -253,13 +268,14 @@ func VerifyExtractedArtifact(found map[string]string, binaryName string, pub ed2
 		ver = strings.TrimSpace(meta.Version)
 	}
 	return VerifiedArtifact{
-		Version:      ver,
-		BinaryPath:   binPath,
-		BinarySHA256: actualSHA,
-		SumsPath:     sumsPath,
-		MetaPath:     metaPath,
-		Meta:         meta,
-		SigPath:      sigPath,
-		Signed:       signed,
+		Version:       ver,
+		BinaryPath:    binPath,
+		BinarySHA256:  actualSHA,
+		SumsPath:      sumsPath,
+		MetaPath:      metaPath,
+		Meta:          meta,
+		SigPath:       sigPath,
+		Signed:        signed,
+		VersionSigned: signed && meta != nil && ver != "" && sums["RELEASE_META"] != "",
 	}, nil
 }
