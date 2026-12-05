@@ -79,10 +79,10 @@ func TestCexPhoneNormalizeCollapsesDistinctValues(t *testing.T) {
 func TestCexPhoneUnicodeBypass(t *testing.T) {
 	d := rules.New(nil)
 	for _, s := range []string{
-		"电话 １３８００１３８０００",                 // 全角数字
-		"电话 138 0013 8000",          // NBSP 分隔
-		"电话 138​0013​8000",          // 零宽空格
-		"电话 138.0013.8000",                    // 点分隔
+		"电话 １３８００１３８０００",   // 全角数字
+		"电话 138 0013 8000", // NBSP 分隔
+		"电话 138​0013​8000", // 零宽空格
+		"电话 138.0013.8000", // 点分隔
 	} {
 		if len(d.Detect(s)) == 0 {
 			t.Errorf("phone not detected in %q", s)

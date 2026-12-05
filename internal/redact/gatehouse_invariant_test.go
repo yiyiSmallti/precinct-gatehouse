@@ -429,7 +429,7 @@ func (s *fakeStore) Get(id, ph string) (string, bool, error) {
 	return v, ok, nil
 }
 func (s *fakeStore) Count(id string) (int, error) { return 0, nil }
-func (s *fakeStore) Sweep(time.Time) error         { return nil }
+func (s *fakeStore) Sweep(time.Time) error        { return nil }
 
 // INV-V2：并发 Put 同一占位符（规范化变体共享占位符的情形）后，存储中的值与内存中的值一致
 // （wmu 保证写入顺序）。用 -race 跑。
