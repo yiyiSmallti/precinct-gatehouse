@@ -51,6 +51,7 @@ e2e/                       假提供方、假策略插件、报告模板
 - **占位符格式**：`{{<KIND>_<8 位哈希>}}`，哈希 = `HMAC(user_key, normalized_value)` 截断；`user_key` 由租户与用户 ID 派生，`personal` 模式为本机随机密钥。
 - **Vault 存储**：内存 map（key: `tenant + user + session`），TTL 跟随会话标签，默认 24 h 无活动清除；`redaction.vault_persist: true` 时同时加密写入 SQLite，重启和 FD 热切换之后仍能回填（见 3.7）。
 - **告诉模型**：请求被改写（有占位符）时，在第一条系统消息末尾附一段说明（没有系统消息就加一条），请模型在回复和工具调用里原样使用占位符、不要求核实、不换成示例值；说明在脱敏之后加入，不会被脱敏。
+- **脱敏范围**：消息正文（字符串、任意类型内容片段的 `text`/`refusal`、内容数组里的裸字符串、非对象的 message 元素）、message 的 `name` 与 `refusal`、历史 `tool_calls` 参数（JSON 的值与对象键）、历史 thinking（`reasoning_content` 等，先替换别处已遮蔽的值再完整检测；适配器转换时本就丢弃 thinking 签名）、工具描述与参数 schema 的说明文字、顶层 `user`（含 Anthropic `metadata.user_id`）、`response_format.json_schema` 的说明与 schema（含 Responses `text.format`）。图片数据与图片 URL 原样发出（审计告警）。
 - **回填范围**：按占位符正则扫描，容忍花括号内空白、大小写，以及模型写成单层括号、括号不成对或去掉括号（去掉括号时须是独立的词）；只回填本轮对照表里有的哈希，其余原样返回；覆盖 `choices[].message.content`、`tool_calls[].function.arguments`（JSON 字符串内替换后校验仍为合法 JSON）与 `thinking` 字段。
 - **增量检测**：检测器插件的结果按（插件名 + 插件实例与进程代次, 文本）的加盐哈希缓存在进程内（LRU，至多 65,536 段文本），多轮请求重发的历史消息不再调用插件，只扫描新增文本；规则与词典本身很快，不缓存。缓存只存类别、偏移与置信度，不存文本；`min_confidence`、`never_mask` 与动作在取出缓存后才应用，所以热重载这些设置无需清缓存；调用失败不缓存。热重载生成的新快照沿用同一缓存（配置未变、仍是同一进程的插件继续命中；插件被换掉或重启后重新调用），`/healthz` 的 `detect_cache{hits, misses, entries}` 报告命中情况。
 - **按来源调整（`redaction.sources.<检测器插件名>`）**：模型类检测器（NER）给的是概率判断，不能像格式确定的规则那样直接拦截，所以可以按插件单独设置（`rules`、`dictionary` 是内置检测器的来源名，检测器插件不能用这两个名字）：
