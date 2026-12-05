@@ -1,8 +1,6 @@
-//go:build invariants_cex
-
 package token
 
-// 反例 CEX-T1。运行：go test -tags invariants_cex ./internal/token/ -run TestCex -v
+// 反例 CEX-T1（已修复：Issue 拒绝负 ttl），转为普通测试：go test ./internal/token/ -run TestCex -v
 
 import (
 	"errors"

@@ -1,9 +1,7 @@
-//go:build invariants_cex
-
 package redact
 
-// 反例测试（gatehouse-core）。每个测试在当前代码上失败，失败即“复现成功”。
-// 运行：go test -tags invariants_cex ./internal/redact/ -run TestCex -v
+// 已修复的反例（gatehouse-core）。原在 gatehouse_invariant_cex_test.go（带 invariants_cex 标签），
+// 修复后转为普通测试。
 
 import (
 	"context"
@@ -16,34 +14,48 @@ import (
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/redact/rules"
 )
 
-// byteSpan 返回 sub 在 text 中第一次出现的字节区间。
-func byteSpan(text, sub string) (int, int) {
-	i := strings.Index(text, sub)
-	return i, i + len(sub)
+// CEX-R6（原标“设计如此、高风险”，已修复：适配器本就丢弃 thinking 签名，改写文本不破坏任何东西）：
+// 历史消息的 thinking/reasoning_content 原先不跑检测，只替换别处已脱敏的值。Anthropic 入口的 thinking 块、Responses 入口的 reasoning 项都会变成
+// reasoning_content，其中独有的敏感值原样出站。
+func TestCexReasoningOnlyValueNotRedacted(t *testing.T) {
+	eng := invEngine(t, nil)
+	req := oai.Object{"messages": []any{
+		map[string]any{"role": "user", "content": "帮我联系客户"},
+		map[string]any{"role": "assistant", "content": "好的", "reasoning_content": "客户电话是 13800138000，邮箱 bob@example.com"},
+		map[string]any{"role": "user", "content": "继续"},
+	}}
+	if _, err := eng.Apply(context.Background(), req, ModeMask, []byte("k"), "u\x00s"); err != nil {
+		t.Fatal(err)
+	}
+	out := string(oai.Encode(req))
+	for _, v := range []string{"13800138000", "bob@example.com"} {
+		if strings.Contains(out, v) {
+			t.Errorf("%q in reasoning_content sent raw: %s", v, out)
+		}
+	}
 }
 
-// CEX-R1：检测器插件返回的类别名不是 [A-Z]+(_[A-Z]+)* 形式（小写、含数字、中文）时，
-// 占位符能生成却永远无法回填（RestoreText 用大写规范形查桶 / 正则不接受数字与中文）。
-// 期望：mask→restore 往返恒等。实际：占位符原样留给用户。
-func TestCexPluginKindNotRestorable(t *testing.T) {
-	for _, kind := range []string{"person", "ADDR2", "人名", "Person"} {
-		text := "客户 张三丰 来电"
-		s, e := byteSpan(text, "张三丰")
-		det := &fakeDet{name: "ner", fn: func(string) ([]Finding, error) {
-			return []Finding{{Kind: kind, Start: s, End: e, Source: "ner"}}, nil
-		}}
-		eng, err := New(config.Redaction{}, []ExternalDetector{det}, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		req := overlapReq(text)
-		if _, err := eng.Apply(context.Background(), req, ModeMask, []byte("k"), "u\x00s"); err != nil {
-			t.Fatal(err)
-		}
-		masked := invUserText(req)
-		got, _ := RestoreText(masked, eng.Vault.Bucket("u\x00s"), nil)
-		if got != text {
-			t.Errorf("kind %q: masked %q restored to %q, want %q", kind, masked, got, text)
+// CEX-R7：walkRequest 只认对象形式的 message 与 type=="text" 的内容片段。非对象的
+// messages 元素、字符串形式的片段、type 为 input_text/refusal 等的片段、message 的 name
+// 字段都不扫描，原样随请求发往外部模型。
+func TestCexUnscannedMessageShapes(t *testing.T) {
+	eng := invEngine(t, nil)
+	req := oai.Object{"messages": []any{
+		"13800138000",
+		map[string]any{"role": "user", "content": []any{
+			"13900139000",
+			map[string]any{"type": "input_text", "text": "13700137000"},
+			map[string]any{"type": "refusal", "refusal": "13600136000"},
+		}},
+		map[string]any{"role": "user", "name": "alice@example.com", "content": "hi"},
+	}}
+	if _, err := eng.Apply(context.Background(), req, ModeMask, []byte("k"), "u\x00s"); err != nil {
+		t.Fatal(err)
+	}
+	out := string(oai.Encode(req))
+	for _, v := range []string{"13800138000", "13900139000", "13700137000", "13600136000", "alice@example.com"} {
+		if strings.Contains(out, v) {
+			t.Errorf("%q sent raw", v)
 		}
 	}
 }
@@ -117,6 +129,38 @@ func hasKind(fs []rules.Finding, k string) bool {
 	return false
 }
 
+// byteSpan 返回 sub 在 text 中第一次出现的字节区间。
+func byteSpan(text, sub string) (int, int) {
+	i := strings.Index(text, sub)
+	return i, i + len(sub)
+}
+
+// CEX-R1：检测器插件返回的类别名不是 [A-Z]+(_[A-Z]+)* 形式（小写、含数字、中文）时，
+// 占位符能生成却永远无法回填（RestoreText 用大写规范形查桶 / 正则不接受数字与中文）。
+// 期望：mask→restore 往返恒等。实际：占位符原样留给用户。
+func TestCexPluginKindNotRestorable(t *testing.T) {
+	for _, kind := range []string{"person", "ADDR2", "人名", "Person"} {
+		text := "客户 张三丰 来电"
+		s, e := byteSpan(text, "张三丰")
+		det := &fakeDet{name: "ner", fn: func(string) ([]Finding, error) {
+			return []Finding{{Kind: kind, Start: s, End: e, Source: "ner"}}, nil
+		}}
+		eng, err := New(config.Redaction{}, []ExternalDetector{det}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := overlapReq(text)
+		if _, err := eng.Apply(context.Background(), req, ModeMask, []byte("k"), "u\x00s"); err != nil {
+			t.Fatal(err)
+		}
+		masked := invUserText(req)
+		got, _ := RestoreText(masked, eng.Vault.Bucket("u\x00s"), nil)
+		if got != text {
+			t.Errorf("kind %q: masked %q restored to %q, want %q", kind, masked, got, text)
+		}
+	}
+}
+
 // CEX-R5：tool_calls 参数里的 JSON 对象键从不脱敏（只扫描值；键只作为上下文前缀，
 // 落在前缀内的命中被裁掉）。键里的手机号/邮箱/词典词原样出站。
 func TestCexToolArgumentObjectKeysNotRedacted(t *testing.T) {
@@ -132,52 +176,6 @@ func TestCexToolArgumentObjectKeysNotRedacted(t *testing.T) {
 	for _, v := range []string{"13800138000", "alice@example.com", invTerm} {
 		if strings.Contains(out, v) {
 			t.Errorf("%q left unredacted in outbound request: %s", v, out)
-		}
-	}
-}
-
-// CEX-R6（设计如此，但风险高）：历史消息的 thinking/reasoning_content 不跑检测，只替换
-// 别处已脱敏的值。Anthropic 入口的 thinking 块、Responses 入口的 reasoning 项都会变成
-// reasoning_content，其中独有的敏感值原样出站。
-func TestCexReasoningOnlyValueNotRedacted(t *testing.T) {
-	eng := invEngine(t, nil)
-	req := oai.Object{"messages": []any{
-		map[string]any{"role": "user", "content": "帮我联系客户"},
-		map[string]any{"role": "assistant", "content": "好的", "reasoning_content": "客户电话是 13800138000，邮箱 bob@example.com"},
-		map[string]any{"role": "user", "content": "继续"},
-	}}
-	if _, err := eng.Apply(context.Background(), req, ModeMask, []byte("k"), "u\x00s"); err != nil {
-		t.Fatal(err)
-	}
-	out := string(oai.Encode(req))
-	for _, v := range []string{"13800138000", "bob@example.com"} {
-		if strings.Contains(out, v) {
-			t.Errorf("%q in reasoning_content sent raw: %s", v, out)
-		}
-	}
-}
-
-// CEX-R7：walkRequest 只认对象形式的 message 与 type=="text" 的内容片段。非对象的
-// messages 元素、字符串形式的片段、type 为 input_text/refusal 等的片段、message 的 name
-// 字段都不扫描，原样随请求发往外部模型。
-func TestCexUnscannedMessageShapes(t *testing.T) {
-	eng := invEngine(t, nil)
-	req := oai.Object{"messages": []any{
-		"13800138000",
-		map[string]any{"role": "user", "content": []any{
-			"13900139000",
-			map[string]any{"type": "input_text", "text": "13700137000"},
-			map[string]any{"type": "refusal", "refusal": "13600136000"},
-		}},
-		map[string]any{"role": "user", "name": "alice@example.com", "content": "hi"},
-	}}
-	if _, err := eng.Apply(context.Background(), req, ModeMask, []byte("k"), "u\x00s"); err != nil {
-		t.Fatal(err)
-	}
-	out := string(oai.Encode(req))
-	for _, v := range []string{"13800138000", "13900139000", "13700137000", "13600136000", "alice@example.com"} {
-		if strings.Contains(out, v) {
-			t.Errorf("%q sent raw", v)
 		}
 	}
 }

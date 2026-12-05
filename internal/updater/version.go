@@ -133,14 +133,14 @@ func cmpPre(a, b []string) int {
 		if a[i] == b[i] {
 			continue
 		}
-		ai, errA := parseNonNegInt(a[i])
-		bi, errB := parseNonNegInt(b[i])
+		numA := isNumericIdent(a[i])
+		numB := isNumericIdent(b[i])
 		switch {
-		case errA == nil && errB == nil:
-			return cmpInt(ai, bi)
-		case errA == nil:
+		case numA && numB:
+			return cmpNumericIdent(a[i], b[i])
+		case numA:
 			return -1 // numeric < non-numeric per SemVer 2.0
-		case errB == nil:
+		case numB:
 			return 1
 		default:
 			if a[i] < b[i] {
@@ -150,6 +150,30 @@ func cmpPre(a, b []string) int {
 		}
 	}
 	return cmpInt(len(a), len(b))
+}
+
+// isNumericIdent reports whether a prerelease identifier is numeric per SemVer 2.0
+// (ASCII digits only, no leading zero). Unlike parseNonNegInt it has no upper bound,
+// so identifiers beyond the int range still compare numerically.
+func isNumericIdent(s string) bool {
+	if s == "" || (len(s) > 1 && s[0] == '0') {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// cmpNumericIdent compares two numeric identifiers (see isNumericIdent) by value
+// without converting them to fixed-width integers.
+func cmpNumericIdent(a, b string) int {
+	if len(a) != len(b) {
+		return cmpInt(len(a), len(b))
+	}
+	return strings.Compare(a, b)
 }
 
 // IsNewerVersion reports whether remote represents a newer release than current.

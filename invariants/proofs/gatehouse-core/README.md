@@ -31,8 +31,36 @@ java -XX:+UseParallelGC -cp /home/user/tools/tla2tools.jar tlc2.TLC -workers 4 -
 
 （TLC 会在当前目录生成 `states/` 与 `*_TTrace_*` 文件，可删；加 `-metadir <tmp>` 可把 states 放到别处。）
 
-反例已回到真实代码复现：`internal/limit/gatehouse_invariant_cex_test.go` 的
-`TestCexRPDOverAdmitAcrossMidnight`（`go test -tags invariants_cex ./internal/limit/ -run TestCexRPD -v`，确定性，每次都失败）。
+反例已回到真实代码复现：`TestCexRPDOverAdmitAcrossMidnight`；修复后该测试转正到
+`internal/limit/gatehouse_invariant_fixed_test.go`（`go test ./internal/limit/ -run TestCexRPD -v`）。
+
+## limit/LimiterDayFixed.tla（修复后，TLC）
+
+CEX-L1 修复后的模型（对应关系写在规格开头注释里）。与原模型相比：`ksDay` 只前进；预留按天
+（`reserved[d]`）；过去日期的晚到请求用该日 DB 计数 + 该日预留判定，不改状态；状态在两次加锁之间被
+推过请求日期时回到 `Ensure` 重试；release 与写 request_log 拆成 `Release`/`Log` 两步（真实代码里
+request_log 在 release 之后才写），release 可计数/不可计数两种都建模；状态前进时把旧日在内存里完成、
+可能还没写进 request_log 的数（`todayCount - loaded`）转成旧日预留。不变量 `RPDHolds` 改为“已接纳且
+在途或以可计数状态结束的请求数 ≤ RPD”（不可计数的请求本来就不计入 RPD）。
+
+| 配置 | 常量 | 结果 |
+|---|---|---|
+| `LimiterDayFixed.cfg` | Procs={p1,p2,p3}、MaxDay=2、RPD=1 | 无错误；8030 生成 / 3341 个不同状态，深度 16 |
+| `LimiterDayFixed_large.cfg` | Procs={p1..p4}、MaxDay=3、RPD=2 | 无错误；1918890 生成 / 574061 个不同状态，深度 23，约 11s |
+
+建模过程中 TLC 先在“没有把旧日内存完成数转成预留”的版本上给出过反例（深度 11：p1 在第 1 天完成、
+request_log 行未写 → 状态前进到第 2 天 → 晚到的 p2（第 1 天）读到 DB 计数 0 被接纳），代码随之加入
+`keyState.leaveDay`。
+
+```sh
+cd limit
+java -XX:+UseParallelGC -cp /home/user/tools/tla2tools.jar tlc2.TLC -workers 4 -deadlock \
+  -config LimiterDayFixed.cfg LimiterDayFixed.tla          # 期望：No error has been found
+java -XX:+UseParallelGC -cp /home/user/tools/tla2tools.jar tlc2.TLC -workers 4 -deadlock \
+  -config LimiterDayFixed_large.cfg LimiterDayFixed.tla    # 期望：No error has been found
+```
+
+原模型 `LimiterDay.tla` 描述的是修复前的代码，保留作记录（`LimiterDay_concurrent.cfg` 仍给出原反例）。
 
 ## limit/retry_after_z3.py（Z3）
 

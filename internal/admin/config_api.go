@@ -1,14 +1,17 @@
 package admin
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -85,10 +88,21 @@ func applySectionToRaw(raw *config.Config, section string, data json.RawMessage)
 			}
 		}
 		var provs []config.Provider
-		if err := json.Unmarshal(data, &provs); err != nil {
+		// UseNumber keeps extra_body integers beyond 2^53 exact (plain Unmarshal
+		// into map[string]any would round them through float64).
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.UseNumber()
+		if err := dec.Decode(&provs); err != nil {
 			return err
 		}
 		for i := range provs {
+			if provs[i].ExtraBody != nil {
+				eb, err := jsonNumbersToNative(provs[i].ExtraBody)
+				if err != nil {
+					return err
+				}
+				provs[i].ExtraBody = eb.(map[string]any)
+			}
 			provs[i].HasKey = false
 			if provs[i].Tiered != nil && provs[i].Tiered.ContextCompress != nil {
 				cc := provs[i].Tiered.ContextCompress
@@ -184,6 +198,44 @@ func applySectionToRaw(raw *config.Config, section string, data json.RawMessage)
 		return errors.New("unknown section: " + section)
 	}
 	return nil
+}
+
+// jsonNumbersToNative replaces json.Number values (from a UseNumber decode) with
+// int64, uint64 or float64 so the YAML encoder writes them as numbers, keeping
+// integers exact where they fit 64 bits. Numbers that do not fit float64 are
+// rejected, as a plain json.Unmarshal would.
+func jsonNumbersToNative(v any) (any, error) {
+	var err error
+	switch t := v.(type) {
+	case map[string]any:
+		for k, val := range t {
+			if t[k], err = jsonNumbersToNative(val); err != nil {
+				return nil, err
+			}
+		}
+		return t, nil
+	case []any:
+		for i, val := range t {
+			if t[i], err = jsonNumbersToNative(val); err != nil {
+				return nil, err
+			}
+		}
+		return t, nil
+	case json.Number:
+		if n, err := t.Int64(); err == nil {
+			return n, nil
+		}
+		if n, err := strconv.ParseUint(t.String(), 10, 64); err == nil {
+			return n, nil
+		}
+		f, err := t.Float64()
+		if err != nil {
+			return nil, fmt.Errorf("extra_body: number %s out of range", t.String())
+		}
+		return f, nil
+	default:
+		return v, nil
+	}
 }
 
 func (s *Server) writeApplyOK(w http.ResponseWriter, res live.ApplyResult) {

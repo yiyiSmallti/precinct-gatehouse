@@ -1,12 +1,10 @@
-//go:build invariants_cex
-
 package e2e
 
 // 反例 CEX-O1（gatehouse-core）：org 模式把主体 ID 拼成 "org:" + tenant + "/" + user，
 // 租户名或用户名含 '/' 时不同 (tenant, user) 得到同一个 ID。vault 桶键 = ID + "\x00" + 会话，
 // 于是两个租户共用占位符映射：B 只要在回复里出现 A 的占位符就会被回填成 A 的原值；
 // 审计 token_id、计量 token_id 也串在一起。
-// 运行：go test -tags invariants_cex ./e2e/ -run TestCexOrgPrincipalIDCollision -v
+// 已修复（pipeline.OrgPrincipalID 无歧义编码），转为普通测试：go test ./e2e/ -run TestCexOrgPrincipalIDCollision -v
 
 import (
 	"fmt"
