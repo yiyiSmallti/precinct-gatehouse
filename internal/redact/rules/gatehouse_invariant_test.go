@@ -54,6 +54,8 @@ func refDetect(d *Detector, text string) []Finding {
 			run(pattern{kind: Domain, re: d.domains})
 		}
 	}
+	// the number passes (numbers.go) run on the whole text in Detect too
+	out = detectNumbers(text, out)
 	sortFindings(out)
 	return out
 }
