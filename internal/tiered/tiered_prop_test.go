@@ -92,9 +92,9 @@ func TestProp_ShrinkSystemMessagesIdempotent(t *testing.T) {
 }
 
 // TestProp_ShrinkSystemMessagesIgnoresStoredKeyOrder: the same property for a
-// starter still stored as the client sent it ({"role","content"} order).
+// starter still stored as the client sent it ({"role","content"} order; found
+// by this test: the raw-byte guard saw a shrink and the starter re-warmed).
 func TestProp_ShrinkSystemMessagesIgnoresStoredKeyOrder(t *testing.T) {
-	t.Skip("NEW BUG: shrinkSystemMessages reports didShrink=true (re-warm; pinned starters stop matching) when the stored system message is still in the client's JSON form and its content is already a prefix of the incoming one, because the idempotence guard compares raw bytes with the re-marshaled {\"content\",\"role\"} message; counterexample: stored {\"role\":\"system\",\"content\":\"You are\"x293 (2049 bytes)}, incoming the same content (tail \"\"; with a 2048-byte stored content a 7-byte tail \"You are\" fails the same way) re-encoded as {\"content\":...,\"role\":\"system\"} -> ok=true shrunk=true; Observe's normalized-equality fast path hides only the identical-content case")
 	rapid.Check(t, func(t *rapid.T) { checkShrinkIdempotent(t, true) })
 }
 
