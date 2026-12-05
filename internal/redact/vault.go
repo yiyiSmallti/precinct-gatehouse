@@ -80,6 +80,9 @@ func (v *Vault) SetStore(s VaultStore, log *slog.Logger) {
 	v.mu.Unlock()
 }
 
+// Persistent reports whether mappings are written through to a store.
+func (v *Vault) Persistent() bool { return v.store != nil }
+
 // SetTTL updates the default bucket TTL and immediately sweeps buckets idle beyond ttl.
 func (v *Vault) SetTTL(ttl time.Duration) {
 	if ttl <= 0 {
@@ -115,6 +118,11 @@ func (v *Vault) sweepLocked(now time.Time) {
 			}
 		}()
 	}
+}
+
+// Bucket returns (creating) the bucket for key and marks it active using the vault's default TTL.
+func (v *Vault) Bucket(key string) *Bucket {
+	return v.BucketWithTTL(key, v.ttl)
 }
 
 // BucketWithTTL returns (creating) the bucket for key, enforcing ttl for expiration, and marks it active.

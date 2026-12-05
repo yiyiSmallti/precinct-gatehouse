@@ -121,6 +121,10 @@ type authStore struct {
 	fails    map[string][]time.Time
 }
 
+func newAuthStore(ttl time.Duration) *authStore {
+	return newAuthStoreWithDB(ttl, time.Hour, nil)
+}
+
 func newAuthStoreWithDB(ttl, idleTTL time.Duration, db *sessionDB) *authStore {
 	if ttl <= 0 {
 		ttl = 12 * time.Hour
