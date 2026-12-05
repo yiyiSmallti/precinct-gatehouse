@@ -1,0 +1,219 @@
+# 属性测试（property tests）清单
+
+目标：把仓库历史上修过的每个 bug 变成一个能概括该类 bug 的属性测试。本文列出 `origin/main` 上的全部修复、对应的属性测试或不可测的原因，以及是否做过“回退验证”。
+
+## 约定
+
+- **Go**：使用 `pgregory.net/rapid`（`go.mod` 新增的唯一依赖）。测试文件为 `*_prop_test.go`，测试函数为 `TestProp_<Thing>`，与被测代码放在同一目录。
+  - `internal/api` 的延迟测试使用 `testing/quick`，因为每个用例都要等一次真实的慢上传。
+  - `plugins/astrlink-detector` 是独立的 Go 模块，同样使用 `testing/quick`，所以该模块的 `go.mod` 没有改动。
+- **JS**：仓库没有 `package.json`，也没有 JS 测试运行器，所以 JS 测试不引入 `fast-check`，而是用 `node:test` 加自带的种子随机数生成器（mulberry32）。文件名为 `*.prop.test.mjs`。
+- **回退验证**：把修复的代码块改回修复前的写法（或等价的仿写），确认属性测试失败并记录反例；再恢复代码，确认测试通过。最终提交里只有测试文件改动，外加 `go.mod`/`go.sum` 中的 rapid 一行。
+  - “是（仿写）”表示原始修复是 squash 合并或改动较大，验证时按修复前的语义写了等价代码，没有逐字回退。
+- **NEW BUG**：在未修改的 main 上就失败的属性。测试保留在文件中，用 `t.Skip("NEW BUG: …")` 跳过，跳过信息里写明反例。只报告，没有修复。
+- **squash 合并说明**：#1、#2、#3、#5、#40、#41 是 squash 合并的，分支上的单个提交（例如 `0924490`、`98ca1f0`）不是 main 的祖先，但它们的代码都在 main 上，所以都计入“在 main 上”。核对方法：在 main 的代码里逐条找到修复内容，并在 main 上做回退验证。
+- **分支独有的修复**：没有。`origin/audit/doc-pruning`、`origin/claude/project-thread-pot25s`、`origin/feat/keys-compat-admin`、`origin/fix/redact-placeholder-hint` 上的提交分别已作为 #40、#1–#3、#5、#41 squash 进 main。
+
+## 运行
+
+```
+go test -race -run 'TestProp_' ./internal/...
+(cd plugins/astrlink-detector && go test -race -run 'TestProp_' ./astrlink/)
+node --test internal/admin/ui/js/pages/logs.prop.test.mjs
+```
+
+rapid 失败时会在 `testdata/rapid/` 下写入 failfile，这些文件不应提交。
+
+## 清单
+
+下表中“验证”一列即“回退验证”：
+
+- **是**：已回退并确认测试失败。
+- **否**：回退后测试仍通过，或该属性不针对任何回退。
+- **—**：没有对应的属性测试。
+
+### 脱敏（redact）
+
+| id | 来源 | bug | 属性测试 / 不可测原因 | 验证 |
+|---|---|---|---|---|
+| R01 | 5228183 | 小写化后字符宽度变化（如 İ、Ⱥ）时用了小写文本的偏移，导致发现项错位或漏检 | `internal/redact/rules/scan_prop_test.go` `TestProp_LowerSameOffsetsKeepsEveryOffset`、`TestProp_ScopedScanMatchesWholeText` | 是 |
+| R02 | 0924490（#1） | 工具参数作为 JSON 字符串时没有按 JSON 脱敏 | `internal/redact/redact_prop_test.go` `TestProp_ToolArgumentsRedactedAsJSON` | 是 |
+| R03 | dcf96e8（#1） | `password=` 等键名上下文中的值（keyed secrets）漏检 | 同上 `TestProp_ToolArgumentsRedactedAsJSON` | 是 |
+| R04 | 68e55e8（#1） | 脱敏 JSON 值时临时加的 “key: ” 上下文前缀被掩码改写，掩码应裁剪到前缀之后（key-prefix masks） | 同上 `TestProp_ToolArgumentsRedactedAsJSON` | 是 |
+| R05 | 9347339（#1） | 工具 schema 中的文本（描述、default）没有脱敏 | `TestProp_ToolSchemaTextRedacted` | 是 |
+| R06 | 0d4e681（#1） | 重叠发现项丢失了 block，掩码范围不是并集 | `TestProp_OverlappingFindingsKeepBlockAndMaskUnion` | 是 |
+| R07 | f7bf16e（#2） | 畸形的 `tool_calls` 条目导致 panic，或被放行 | `TestProp_MalformedToolCallsRejected` | 是 |
+| R08 | 0924490（#1） | 字典里的空词条在每个偏移处都会命中 | `TestProp_BlankDictionaryTermsIgnored` | 是 |
+| R09 | 0417185 / 77ea398（#12） | 大段 base64 内联图片被正则扫描（卡顿 90s）；修复后图片前后的 PII 仍要能检出 | `TestProp_InlineImageSkippedButSurroundingPIIDetected` | 是 |
+| R10 | d710b1b（#41） | 回填时没有容忍单层括号或去掉括号的占位符 | `TestProp_RestoreTextToleratesBraceVariants` | 是 |
+| R11 | d710b1b（#41） | 提示模型原样使用占位符（新增功能，不是 bug） | `TestProp_AddHintOnceAtEndOfFirstSystemMessage`（功能不变量） | 否 |
+| R12 | fa5b199（#33） | failover 时 rules_only 检测器的降级状态没有保留，每次尝试都重新等待超时 | `TestProp_RulesOnlyDetectorWaitedForOncePerRequest` | 是 |
+| R13 | fa5b199（#33） | `redaction.sources` 作用到了内置发现项上，插件的 max_action 可以降级内置的 block | `TestProp_SourcesNeverApplyToBuiltinFindings` | 是 |
+| R14 | fa5b199（#33） | 分类器的脱敏没有共享检测器降级状态 | 未写（可测：需要搭建 route 分类器、PrepareFunc 和慢检测器；e2e G18 覆盖） | — |
+| R15 | ac5d276（#31） | 持久化写入失败的映射之后不再重试 | `internal/redact/vault_prop_test.go` `TestProp_PersistentVaultRecoversEveryMapping` | 是 |
+| R16 | ac5d276（#31） | 存储中的桶已过期或被重置，但内存中的桶仍在使用，映射没有重新持久化 | 同上 | 是 |
+| R17 | ac5d276（#31） | 会话仍在使用时，存储中的映射按 vault_ttl 过期；热重载缩短 TTL 后没有考虑旧的节流间隔 | `TestProp_StoredBucketOutlivesItsActivityLag` | 是 |
+| R18 | ac5d276（#31） | 并发 Put 时，写透到存储的顺序与内存更新顺序不一致 | `TestProp_ConcurrentPutsLeaveStoreEqualToMemory`（-race） | 是 |
+| R19 | ac5d276（#31） | sweep 删除条目和删除桶不是原子操作，会留下孤儿条目 | 未写（可测：需要针对 SQLite VaultStore 做交错写入） | — |
+| R20 | 8b712bb（#5） | 热重载的 vault_ttl 要到重启后才生效 | `TestProp_BucketExpiresAfterTheEngineTTL` | 是 |
+
+### 协议转换（compat）
+
+| id | 来源 | bug | 属性测试 / 不可测原因 | 验证 |
+|---|---|---|---|---|
+| C01 | 98ca1f0（#5） | 并行工具调用在 Responses 流中被重复完成，或名字为空 | `internal/compat/compat_prop_test.go` `TestProp_ResponsesStreamReassemblesParallelToolCalls` | 是（仿写） |
+| C02 | 98ca1f0（#5） | 并行工具调用在 Anthropic 流中生成了多余的 block | `TestProp_AnthropicStreamReassemblesParallelToolCalls` | 是（仿写） |
+| C03 | 64101b5 | 流中工具名晚于参数到达时，Responses 输出的名字为空 | `TestProp_ResponsesStreamLateToolNames` | 是 |
+| C04 | 7e0f0c7（#32） | Responses 的 reasoning 项没有回传为 reasoning_content | `TestProp_ResponsesInputKeepsEveryItem` | 是 |
+| C05 | 9ea35a4 | 无法识别的工具输出片段（如 resource、非对象）被丢弃，应保留为文本 | 同上 | 是 |
+| C06 | 6d1c6cf | base64 图片对象没有转换；无法转换的图片应保留为文本 | 同上 | 是 |
+| C07 | 69c4472（#13） | 文档块、Codex 输入项、custom 工具（custom_tool_call 参数为空）、additional_tools 处理有误 | 同上 | 是 |
+| C08 | 0417185（#12） | 工具图片留在 tool 消息里，应移到紧随其后的 user 载体消息 | 同上 | 是（仿写） |
+| C09 | 904daf6（#5） | Anthropic tool_result 中的图片被丢弃 | `TestProp_AnthropicToolResultKeepsTextAndImages` | 是 |
+| C10 | 64101b5 | JSON 编码的工具输出中的文件没有识别 | 未写（可测；本次只覆盖了图片和文本片段） | — |
+
+### oai 公共函数
+
+| id | 来源 | bug | 属性测试 / 不可测原因 | 验证 |
+|---|---|---|---|---|
+| O01 | 0417185 / 77ea398 | 换行折叠的 base64 图片被拆成多段；下一行的数字被并入图片 span | `internal/oai/oai_prop_test.go` `TestProp_DataImageSpansCoverExactlyTheImage` | 是 |
+| O02 | 25381fd（#5） | 估算 prompt token 时没有计入 tools | `TestProp_EstimateTokensCountsTools` | 是 |
+| O03 | 77ea398 | LastUserText 取到了工具图片载体消息，而不是用户的问题 | `TestProp_LastUserTextSkipsToolImageCarriers` | 是 |
+| O04 | 69c4472（#13） | 二进制工具输出（如 .docx/.pdf 原始字节）没有拦截；同时普通文本和 ANSI 日志不能被误伤 | `TestProp_BinaryGuardOnlyReplacesBinaryToolOutput` | 是 |
+
+### 管道（pipeline / api）
+
+| id | 来源 | bug | 属性测试 / 不可测原因 | 验证 |
+|---|---|---|---|---|
+| P01 | 68e55e8（#1） | 不完整的流（没有 [DONE] 或 finish）被当作成功 | `internal/pipeline/pipeline_prop_test.go` `TestProp_RelayStreamOutcome` | 是 |
+| P02 | bdefef6（#8） | 流错误分类不对；非 JSON 行或只有 usage 的块被算作首字 | 同上 | 是 |
+| P03 | 1046850（#20） | 等待上游和流式阶段客户端主动断连时记为 502，应为 499 | `TestProp_RelayStreamClientCancelIs499`、`TestProp_UpstreamFailureStatus` | 是 |
+| P04 | 355aa73 / 1046850 | 请求体读取错误被一律记为 413；客户端取消应记为 499 | `TestProp_BodyReadErrorClassification` | 是（仿写） |
+| P05 | 8d95211（#22） | TTFT 从请求开始计时，把上传时间算进去了 | `TestProp_TTFTMeasuredFromEndOfUpload` | 是 |
+| P06 | 226c64a（#24） | latency_ms 包含了客户端上传时间 | `internal/api/latency_prop_test.go` `TestProp_LatencyExcludesUpload`（testing/quick） | 是 |
+| P07 | 355aa73、e535b7f、f4b39f0、e4aaaf2、3ce1e1c（#8/#9/#17） | 流中 SSE keepalive；慢请求体期间的 keepalive；keepalive 开始后的 failover；禁用 keepalive；取消与关闭的协调 | 未写（可测但依赖真实计时器和 failover 编排；现有单测和 e2e 覆盖） | — |
+| P08 | a243a08（#1） | 读取响应时失败的 provider 调用没有计量 | 未写（可测，需要搭建 Pipeline、Meter 和故障上游） | — |
+| P09 | 9347339 / dcf96e8 / 0924490（#1） | 预算竞争、已取消调用、流错误文本、audit 错误 | 未写（可测，需要搭建完整 pipeline） | — |
+| P10 | 68e55e8（#1） | provider 跟随重定向，把请求体和 key 带到别的主机 | `internal/provider/provider_prop_test.go` `TestProp_ProviderNeverFollowsRedirects` | 是 |
+| P11 | 8d0e94c（#3） | provider 插件超时没有生效；错误文本回显了请求内容 | 未写（需要 go-plugin 子进程） | — |
+
+### 路由（route）
+
+| id | 来源 | bug | 属性测试 / 不可测原因 | 验证 |
+|---|---|---|---|---|
+| T01 | 0924490 / dcf96e8 / 9347339 / f7bf16e（#1/#2） | turn 缓存的键没有区分 source、reasoning、image、data class；没有 TTL；命中时重新计算候选 | `internal/route/route_prop_test.go` `TestProp_TurnCacheReusesOnlyTheSameTurn` | 是 |
+| T02 | dcf96e8（#1） | usage 组的计量：成员重复或嵌套时重复计入，或者漏计 | `TestProp_UsageCreditsEachGroupOnce` | 是 |
+| T03 | 6fc14e8（#3） | Members 没有包含规则目标，组织策略放行一个组后，该组的规则路由失效 | `TestProp_DecisionsStayWithinGroupMembers` | 是 |
+| T04 | 0924490 / 9347339 / 68e55e8（#1） | confidential 请求被发给外部分类器；分类器看到了不满足条件的规则；未调用分类器也被计量 | `TestProp_ClassifierSeesOnlyEligibleRulesAndNoConfidentialText` | 是 |
+
+### 分层路由（tiered）
+
+| id | 来源 | bug | 属性测试 / 不可测原因 | 验证 |
+|---|---|---|---|---|
+| D01 | bdefef6（#8） | commonPrefixClean 反复缩短前缀，导致每次都 LCP-shrunk 和 NeedsWarm | `internal/tiered/tiered_prop_test.go` `TestProp_CommonPrefixCleanIsAFixedPoint`、`TestProp_ShrinkSystemMessagesIdempotent` | 是 |
+| D02 | 25381fd（#5） | 目标 URL 拼接成 /v1/v1，并且丢掉了 query | `TestProp_TargetChatURLJoinsPathsOnce` | 是 |
+| D03 | 775c993（#9） | 摘要器接受了 finish_reason 不是 stop 的结果 | `TestProp_SummarizerAcceptsOnlyFinishedCompletions` | 是 |
+| D04 | 226c64a（#24） | 同一 tier 有多个节点时，所有请求都落到第一个节点 | `TestProp_SameTierPicksLeastLoaded` | 是（仿写） |
+| D05 | 7d937b3 / 775c993（#9） | checkpoint 的机密性可以被降级；机密 checkpoint 被写入磁盘 | `TestProp_CheckpointConfidentialityIsMonotonic` | 是 |
+| D06 | 7bd8371（#39） | 路由的 tools 哈希和消息前缀哈希没有按规范 JSON 键序计算，预热的前缀匹配不上客户端请求 | `internal/tiered/prefix_prop_test.go` `TestProp_WarmedPrefixMatchesClientKeyOrder` | 是 |
+| D07 | 7bd8371（#39） | 规范化后保留的 tools 数组、starter 重新计算键、direct-hit 兼容性校验 | 未写（可测；本次只覆盖哈希一项） | — |
+| D08 | bdefef6（#8） | 长 prefill 期间探针误判节点不健康；499 误触发切换；Mooncake L3 写入竞态；X-Context 头透传 | 不可做属性：依赖真实时序、外部 KV 缓存和后端行为；e2e G12 覆盖 | — |
+| D09 | 775c993、8b712bb、48b9c6f、904daf6（#5/#9） | reload 中止、磁盘序列化、快照路由隔离、starter 信任边界和预热鉴权、磁盘哈希和 key 写入保护、不健康节点 failover | 未写（可测但需要较大的 Router 搭建） | — |
+
+### 配置（config）
+
+| id | 来源 | bug | 属性测试 / 不可测原因 | 验证 |
+|---|---|---|---|---|
+| G01 | 98ca1f0（#5） | 没有 backends 的 tiered provider 被判为 local | `internal/config/config_prop_test.go` `TestProp_DefaultTargetLocalOnlyWhenEveryDestinationIsLoopback` | 是 |
+| G02 | 226c64a（#24） | 同一 tier 不允许多个节点 | `TestProp_TieredBackendsMaySharePerTierButNotIDs` | 是 |
+| G03 | fa5b199（#33） | NaN 的 min_confidence 通过了校验 | `TestProp_MinConfidenceMustBeWithinUnitInterval` | 是 |
+| G04 | 8d0e94c / fa5b199（#3/#33） | 检测器引用的插件类型没有校验；插件可以占用保留的内置源名 | `TestProp_DetectorReferencesNeedDetectorPlugins` | 是 |
+| G05 | a5ea1a1 | 显式配置为空的 fallback_dns 被替换成默认值 | `TestProp_FallbackDNSExplicitListIsKept` | 是 |
+| G06 | 98ca1f0 / 25381fd（#5） | live reload、批量配置、key 别名 | 未写（可测） | — |
+
+### 额度和 key（limit / keys）
+
+| id | 来源 | bug | 属性测试 / 不可测原因 | 验证 |
+|---|---|---|---|---|
+| L01 | 588a748（#10） | 数据库拒绝的扣费被丢弃；日期翻转时重新加载忘记了待写的积压 | `internal/limit/limit_prop_test.go` `TestProp_TokenUsageSurvivesLedgerFailuresAndReloads` | 是 |
+| L02 | 5189cf9（#10） | 重新加载时的旧快照覆盖了期间落下的扣费（应在 ledgerMu 下重新加载） | `TestProp_ConcurrentChargesSurviveReloads`（-race） | 否：回退后 10×100 个用例仍通过，单连接 SQLite 让竞争窗口极小 |
+| L03 | 5189cf9 / b04c501（#10） | OTLP 头、模型过滤、统计页丢弃过期响应、小时桶按本地时区对齐 | 未写（统计页是 JS DOM 生命周期；其余可测） | — |
+| K01 | 25381fd（#5） | 与 Lookup 并发的禁用、删除、重置被缓存了整个 TTL | `internal/keys/keys_prop_test.go` `TestProp_LookupNeverServesAStaleKey` | 是 |
+
+### 审计和插件（audit / plugin）
+
+| id | 来源 | bug | 属性测试 / 不可测原因 | 验证 |
+|---|---|---|---|---|
+| A01 | 8d0e94c（#3） | 写入过程中队列溢出，之后把未发送的记录和已发送的批次一起删掉 | `internal/audit/forward_prop_test.go` `TestProp_AuditForwarderNeverLosesQueuedRecords` | 是 |
+| A02 | fa5b199（#33） | 插件返回 NaN 或 Inf 的置信度，导致审计记录无法编码 | `internal/plugin/score_prop_test.go` `TestProp_DetectorScoreIsAlwaysAProbability` | 是（只删去 Inf 判断时测试仍通过，因为 Inf 已被 <0 和 >1 两个分支钳住） |
+| A03 | ac5d276（#31） | 插件崩溃后自动重启 | 不可做属性：需要 go-plugin 子进程；e2e G17 覆盖 | — |
+
+### 更新器（updater）
+
+| id | 来源 | bug | 属性测试 / 不可测原因 | 验证 |
+|---|---|---|---|---|
+| U01 | 509e5f9 | tag 和 digest 同时出现时，tag 残留在仓库名里 | `internal/updater/updater_prop_test.go` `TestProp_ParseImageRefSplitsEveryForm` | 是 |
+| U02 | 509e5f9 | 信任了 registry 返回的 Docker-Content-Digest，没有校验 manifest 内容的哈希 | `TestProp_ManifestMustMatchItsDigest` | 是 |
+| U03 | f5d11e5 | manual 构建永远无法更新到 SemVer 版本 | `TestProp_IsNewerVersion` | 是 |
+| U04 | ce0fa1b（#28） | supervisor 遇到未知 YAML 字段就退回默认配置 | `TestProp_SupervisorConfigIgnoresUnknownFields` | 是（仿写严格解码） |
+| U05 | f4ff4c4、a5ea1a1、25969dc、f5d11e5（ConfirmBoot）、509e5f9（其余项）、f02f555、4beb7e3 | 回滚、supervise、排空时停止接收请求、保留待更新项、自动应用策略等多轮 Codex review 修复 | 未写（多为进程、文件系统和信号编排，需要逐项拆解；现有单测覆盖） | — |
+
+### 管理台（admin / JS）
+
+| id | 来源 | bug | 属性测试 / 不可测原因 | 验证 |
+|---|---|---|---|---|
+| M01 | 23ad207（#35） | AstrLink 下载没有自动回退到 GitHub 镜像；镜像列表有重复 | `internal/admin/astrlink_prop_test.go` `TestProp_GitHubDownloadsFallBackThroughMirrors` | 是 |
+| M02 | 6dc5e67（#36） | 上游 404 后仍逐个尝试镜像 | 同上 | 是 |
+| M03 | 6dc5e67（#36） | ORT 回退到 PyPI wheel | 未写（可测，需要构造 wheel zip） | — |
+| M04 | 3f1d095 | AstrLink 安装器使用更新器的 fallback DNS | 不可做属性：依赖真实 DNS 解析；e2e G20 覆盖 | — |
+| M05 | 226c64a / 8d95211（#22/#24） | 日志页 tok/s 受上传时间影响 | `internal/admin/ui/js/pages/logs.prop.test.mjs` `TestProp_OutputSpeedUsesServiceTime`（node:test，种子生成器） | 是 |
+| M06 | 48b9c6f、904daf6、8b712bb、#29（976b859）、588a748 | 修改密码时撤销会话、session_ttl 热重载、日志分页和筛选、保留期默认值、UI 配置默认值、品牌设置原子校验、TOML 转义、模板保存等 | 未写（多为 UI DOM 或管理台 API；会话和品牌校验可测） | — |
+
+### 插件模块（plugins/astrlink-detector）
+
+| id | 来源 | bug | 属性测试 / 不可测原因 | 验证 |
+|---|---|---|---|---|
+| N01 | c8ea7ea（#34） | 文本开头被 charsmap 删除的字符没有计入偏移，导致实体末尾没有被掩码 | `plugins/astrlink-detector/astrlink/tokenizer_prop_test.go` `TestProp_NormalizeKeepsOriginalOffsets`（testing/quick） | 是 |
+| N02 | c8ea7ea（#34） | 窗口归属的计算是二次复杂度 | 不可做属性：属于性能问题，结果相同；需要 ONNX 模型 | — |
+
+### 不可测：文档、CI、部署、e2e
+
+| id | 来源 | 内容 | 原因 |
+|---|---|---|---|
+| X01 | 66b5608 / 16489c7（#15） | systemd pull timer 改用 OnActiveSec 和 OnUnitInactiveSec 重新触发 | 只有 systemd unit 文件，没有代码 |
+| X02 | 8e62cbc（#38） | release 用 zig cc 针对 glibc 2.28 构建 | CI 配置 |
+| X03 | 0e3bb5f（#40） | 文档约束接入 CI，裁剪生成的报告 | CI 和文档 |
+| X04 | 2ee9960 | 文档地址脱敏 | 文档 |
+| X05 | 3790314 | PR 中保持生成的 e2e 报告不变 | 仓库杂务 |
+| X06 | 33ae80d | e2e 等待取消前先排空上游请求体 | e2e 不稳定的修复，只改了测试代码 |
+| X07 | 8a65aaa（#4） | 策略缓存默认值从 60s 改为 5s | 只是常量默认值；行为需要运行中的 AuthPolicy 插件子进程，且没有可注入的时钟；e2e G5 覆盖 |
+
+## 新发现的 bug（NEW BUG，已跳过并报告，未修复）
+
+1. **Anthropic 流中工具名晚于参数到达**
+   - 位置：`internal/compat/anthropic.go` `AnthropicTranslator.OnChunk`
+   - 问题：在工具调用的第一个片段就发送 `content_block_start`。如果 id 和 name 在后续 chunk 才到达，tool_use block 的 id 和 name 都是空的。64101b5 只修了 Responses 翻译器。
+   - 反例：chunk1 `{index:0, function:{arguments:"{\"k\":0,\"v\":\"\"}"}}`，chunk2 `{index:0, id:"call_0", function:{name:"tool_a"}}`，结果为 id `""`、name `""`。
+   - 测试：`TestProp_AnthropicStreamLateToolNames`
+
+2. **tiered `shrinkSystemMessages` 受存储的键序影响**
+   - 位置：`internal/tiered/starter_cache.go` `shrinkSystemMessages`
+   - 问题：存储的系统消息仍是客户端的 `{"role","content"}` 键序时，即使内容已经是传入内容的前缀，也会返回 shrunk=true。这会导致重新预热，pinned starter 失配。
+   - 反例：存储内容为 `"You are"×293`（2049 字节），传入内容相同但以 `{"content","role"}` 键序编码，结果 ok=true、shrunk=true。
+   - 测试：`TestProp_ShrinkSystemMessagesIgnoresStoredKeyOrder`
+
+3. **`DataImageSpans` 吞掉下一行**
+   - 位置：`internal/oai/dataimage.go` `scanBase64`（`allowWrap=true`，脱敏使用）
+   - 问题：图片最后一行是满行且无填充时，如果下一行是长度为 4 的倍数、只含 base64 字符的词，这一行会被并入图片 span，脱敏随之跳过。
+   - 反例：
+     - `"data:image/png;base64," + base64(300 个零字节) + "\nNote"`：span 为 [0,427)，应为 [0,422)。
+     - 在 `redact.detect` 中，`"银行卡号如下 " + 1140 字节、按 76 列折行的图片 + "\n4111111111111111"`：0 个发现项。1141 字节（有填充）时为 1 个。
+   - 测试：`TestProp_DataImageSpansNeverSwallowNextLine`
+
+4. **limit 日期切换竞争时当日计数被清零**
+   - 位置：`internal/limit/limit.go` `Acquire`（约第 148–156 行）
+   - 问题：ensureDay 与加锁之间，另一个日期的重新加载切换了 `ks.day`，Acquire 随后把 `tokToday`（跨月时还有 `tokMonth`）清零，但没有重新加载。之后同一天的请求也不会重新加载，与代码注释不符。结果是日额度（以及跨月时的月额度）少计。
+   - 反例（依赖竞争）：12-02 的 5 个 worker × 7 次 × 50 token，同时并发查询 11-29、11-30、12-01 的 Snapshot，结果 today=950、total=1750，期望都是 1750。
+   - 测试：`TestProp_ConcurrentChargesKeepTodayCounter`
+
+另有一项观察，目前不是 bug：`route.Decide` 第一次（未命中缓存）返回的 `Decision.Candidates` 与缓存条目共用底层数组。目前没有调用方修改它。
