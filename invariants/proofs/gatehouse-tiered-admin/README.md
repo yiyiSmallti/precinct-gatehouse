@@ -1,6 +1,6 @@
 # gatehouse-tiered-admin：证明与模型运行说明
 
-本目录的内容都只新增，不改仓库源码。
+本目录的内容都只新增，不改仓库源码。（fix-D 修复后追加了修复后的 cfg 与运行结果，见各节“修复后”。）
 
 ## 1. StarterWarm.tla：starter 预热状态机（TLA+ / TLC）
 
@@ -28,6 +28,9 @@ $TLC -config StarterWarm.cfg               StarterWarm.tla   # 期望：NoStaleC
 $TLC -config StarterWarmFixed.cfg          StarterWarm.tla   # 期望：No error（修复后 102 个可达状态全部满足）
 $TLC -config StarterWarmLiveness.cfg       StarterWarm.tla   # 期望：No error（修复 + 定时兜底下 needs ~> ~needs）
 $TLC -config StarterWarmLivenessNoTimer.cfg StarterWarm.tla  # 期望：EventuallyWarm 被违反（CEX-T7 / INV-T-15）
+# 修复后（FIXED_WAKE=TRUE 建模 warmRerun 重新唤醒，见下文“修复后模型”）
+$TLC -config StarterWarmLivenessNoTimerFixed.cfg StarterWarm.tla  # 期望：No error（无定时器也满足 needs ~> ~needs）
+$TLC -config StarterWarmAllFixed.cfg            StarterWarm.tla  # 期望：No error（两处修复 + 允许失败/定时器下的安全性）
 ```
 
 TLC 会生成 `states/` 和 `StarterWarm_TTrace_*`，可删除。
@@ -39,7 +42,24 @@ TLC 会生成 `states/` 和 `StarterWarm_TTrace_*`，可删除。
 - EventuallyWarm（无定时器）：`Observe → AdminWarm(持锁) → Snapshot → Observe(needs=TRUE, trig=1) → LoopWake(TryLock 失败, trig 被消费) → Complete` 之后无人再唤醒。
   真实代码：`go test -tags invariants_cex -race -run TestInvariantCEX_TriggerLostWhileAdminWarmHoldsLock ./internal/tiered/`
 
-MutualExclusion（同时最多一个预热执行者）在 4 个配置的全部可达状态上成立（有限模型穷举）。
+MutualExclusion（同时最多一个预热执行者）在全部配置的全部可达状态上成立（有限模型穷举）。
+
+### 修复后模型（fix-D）
+
+代码已按模型修复：
+- INV-T-11：`warmOne` 完成时比较“所预热快照的预热载荷”与“当前条目的预热载荷”，不同则保留 `NeedsWarm`、不写 `LastWarmed`/`EstTokens`，并 `triggerWarm()`——即模型中 `FIXED=TRUE`（Complete 只在 `snap = ver` 时清 needs）。
+- INV-T-15：新增 `StarterCache.warmRerun`。`WarmDue(false)` TryLock 失败时置位并再 TryLock 一次；持锁者释放 `warmRunMu` 后若置位则清除并 `triggerWarm()`；全量运行取锁后清除（单条目 Warm 不清除）。模型中由常量 `FIXED_WAKE` 与变量 `rerun` 表示（`Release` 动作）。原 4 个 cfg 均加 `FIXED_WAKE = FALSE`，结果与修复前相同。
+
+修复后运行结果（TLC，`-workers 4`）：
+
+| cfg | FIXED | FIXED_WAKE | ALLOWFAIL | ALLOWTICK | 结果 | 状态数（distinct） |
+|---|---|---|---|---|---|---|
+| StarterWarm.cfg | F | F | T | T | NoStaleClear 违反（修复前反例，保留） | 69（发现时） |
+| StarterWarmFixed.cfg | T | F | T | T | No error | 102 |
+| StarterWarmLiveness.cfg | T | F | F | T | No error | 99 |
+| StarterWarmLivenessNoTimer.cfg | T | F | F | F | EventuallyWarm 违反（修复前反例，保留） | 94 |
+| StarterWarmLivenessNoTimerFixed.cfg | T | T | F | F | No error | 114 |
+| StarterWarmAllFixed.cfg | T | T | T | T | No error | 137 |
 
 ## 2. version_order_z3.py：CompareVersions 全预序（Z3）
 
@@ -57,7 +77,10 @@ python3 -I version_order_z3.py 4     # K=2/3/4 均输出 PROVED (unsat)
 在有限域（2768 个版本串、7,661,824 个有序对，含溢出数字、前导零、v 前缀、+build、空白）上穷举直接验证真实函数。
 
 脚本最后一行的 `semantic note ... sat` 不是证明失败：它说明溢出数字（> uint64）退化为字母数字比较，
-这会让顺序仍是全预序、但违背 SemVer 数值语义——即 CEX-U1。
+这会让顺序仍是全预序、但违背 SemVer 数值语义——即 CEX-U1。fix-D 已修复真实代码（数字标识符按长度再按字典序比较，
+不再受 int 范围限制），该说明描述的是修复前的代码；修复后的数值语义由
+`internal/updater/updater_invariant_fixed_test.go: TestInvariantCEX_PrereleaseNumericOverflowOrder` 验证，
+全预序仍由 `TestInvariant_CompareVersionsTotalPreorderExhaustive` 在同一有限域上穷举验证（含溢出数字）。
 
 ## 3. 其他证据
 
