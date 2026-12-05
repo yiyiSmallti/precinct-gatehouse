@@ -314,17 +314,19 @@ func clientIP(r *http.Request) string {
 	}
 	host = strings.Trim(host, "[]")
 	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-		if rip := strings.TrimSpace(r.Header.Get("X-Real-IP")); rip != "" {
-			return rip
-		}
-		// Use the right-most X-Forwarded-For entry: it is the address the trusted
-		// loopback proxy appended. Entries to its left are supplied by the client
-		// and must not key the login lockout.
+		// Use the right-most X-Forwarded-For entry first: it is the address the
+		// trusted loopback proxy appended. Entries to its left are supplied by the
+		// client and must not key the login lockout. X-Real-IP comes second:
+		// some proxies (Caddy by default) pass a client's own X-Real-IP through,
+		// so a client could rotate it to dodge the lockout.
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 			parts := strings.Split(xff, ",")
 			if last := strings.TrimSpace(parts[len(parts)-1]); last != "" {
 				return last
 			}
+		}
+		if rip := strings.TrimSpace(r.Header.Get("X-Real-IP")); rip != "" {
+			return rip
 		}
 	}
 	return host
