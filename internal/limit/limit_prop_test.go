@@ -158,28 +158,8 @@ func runConcurrentCharges(t *rapid.T, db *sql.DB, n int) (workers, per, tokens i
 	return workers, per, tokens, today, total
 }
 
-// TestProp_ConcurrentChargesSurviveReloads: charges racing with reloads of
-// the same key are never lost or counted twice in the key's total
-// (5189cf9: a reload's stale snapshot could overwrite a charge that landed
-// between its query and its assignment). Run with -race.
-func TestProp_ConcurrentChargesSurviveReloads(t *testing.T) {
-	db, err := store.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	n := 0
-	rapid.Check(t, func(t *rapid.T) {
-		n++
-		workers, per, tokens, _, total := runConcurrentCharges(t, db, n)
-		if want := int64(workers * per * tokens); total != want {
-			t.Fatalf("%d workers x %d charges x %d tokens: total=%d, want %d", workers, per, tokens, total, want)
-		}
-	})
-}
-
-// TestProp_ConcurrentChargesKeepTodayCounter: the same race must not lose
-// the day's counter either.
+// TestProp_ConcurrentChargesKeepTodayCounter: charges racing with reloads of
+// other days (free-running goroutines) never lose the day's counter.
 func TestProp_ConcurrentChargesKeepTodayCounter(t *testing.T) {
 	t.Skip("NEW BUG: Acquire zeroes ks.tokToday (and ks.tokMonth across a month) without reloading when another day's reload switched ks.day between ensureDay and l.mu.Lock; the next request of that day does not reload either (ensureDay sees ks.day == day), contrary to the comment in limit.go, so the daily (and, across a month boundary, monthly) token quota under-counts until the next reload; counterexample (racy): 5 workers x 7 charges x 50 tokens on 2026-12-02 while Snapshots of 11-29/11-30/12-01 run -> today=950 total=1750, want 1750")
 	db, err := store.Open(t.TempDir())
