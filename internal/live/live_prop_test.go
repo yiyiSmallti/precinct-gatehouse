@@ -58,7 +58,7 @@ func TestProp_ApplyNeverOverwritesAnUnseenDiskEdit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		disk := initial  // what the file holds
+		disk := initial   // what the file holds
 		loaded := initial // what the manager has loaded or written
 		for step, steps := 0, rapid.IntRange(1, 12).Draw(t, "steps"); step < steps; step++ {
 			op := rapid.SampledFrom([]string{"apply", "applySerialized", "edit"}).Draw(t, "op")
