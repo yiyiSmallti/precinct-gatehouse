@@ -45,6 +45,7 @@ redaction:
 `
 
 func TestG19AstrLink(t *testing.T) {
+	t.Parallel()
 	model, ort := os.Getenv("ASTRLINK_DIR"), os.Getenv("ORT_LIB")
 	if model == "" || ort == "" {
 		t.Skip("set ASTRLINK_DIR and ORT_LIB to run the real NER plugin")

@@ -44,12 +44,24 @@ func TestMain(m *testing.M) {
 	gatehouse = filepath.Join(dir, "gatehouse"+exe)
 	fakeDetPath = filepath.Join(dir, "fakedetector"+exe)
 	fakePlugPath = filepath.Join(dir, "fakeplugin"+exe)
+	// the three binaries build concurrently; go build shares its cache safely
+	var wg sync.WaitGroup
+	errs := make(chan error, 3)
 	for out, pkg := range map[string]string{gatehouse: "../cmd/gatehouse", fakeDetPath: "./fakedetector", fakePlugPath: "./fakeplugin"} {
-		cmd := exec.Command("go", "build", "-o", out, pkg)
-		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-		if err := cmd.Run(); err != nil {
-			panic(fmt.Sprintf("build %s: %v", pkg, err))
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cmd := exec.Command("go", "build", "-o", out, pkg)
+			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+			if err := cmd.Run(); err != nil {
+				errs <- fmt.Errorf("build %s: %v", pkg, err)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	if err := <-errs; err != nil {
+		panic(err.Error())
 	}
 	code := m.Run()
 	os.RemoveAll(dir)

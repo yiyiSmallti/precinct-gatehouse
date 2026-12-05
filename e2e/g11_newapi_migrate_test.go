@@ -44,6 +44,7 @@ func getUsageToken(t *testing.T, baseRoot, path, token string) (int, map[string]
 }
 
 func TestG11NewAPIMigrate(t *testing.T) {
+	t.Parallel()
 	rep := newReport(t, "G11-newapi-migrate", "G11 存量密钥导入与 New-API 用量接口兼容",
 		"验证通过 stdin 导入既有 sk- 明文密钥（不回显明文、拒绝重复导入）、导入密钥正常调用 chat 接口，以及 GET /api/usage/token/（含无斜杠路径）返回 New-API 兼容格式。")
 

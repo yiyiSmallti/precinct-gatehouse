@@ -89,6 +89,7 @@ func g15Roles(ms []any) string {
 }
 
 func TestG15Documents(t *testing.T) {
+	t.Parallel()
 	rep := newReport(t, "G15-documents", "G15 文档块、Codex 输入项与二进制工具输出（issue #11 补充需求）",
 		"假上游记录网关转发的 Chat Completions 请求。覆盖 `/v1/messages` 的 `document` 块与 `tool_result` 图片、`/v1/responses` 的 `input_file`、`custom` 工具与 Codex 输入项、assistant 文本与工具调用合并，以及所有协议共用的二进制工具输出拦截。")
 	fake := startFake(t, "ds")

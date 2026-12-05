@@ -150,6 +150,7 @@ func g17Until(limit time.Duration, call func() Response, ok func(Response) bool)
 }
 
 func TestG17PluginRestart(t *testing.T) {
+	t.Parallel()
 	rep := newReport(t, "G17-plugin-restart", "G17 插件崩溃自动重启",
 		"每个插件由 supervisor 监控，进程退出后按指数退避重启（1 s 起、翻倍、上限 30 s；稳定运行 30 s 后回到 1 s），重启成功后原子替换 client 与实现。假插件收到指令即 `os.Exit(3)`：检测器 `#crash-detector`、Provider `#crash-provider`、Hooks `#crash-hook`、策略令牌 `tok-crash`。断言崩溃窗口内 fail-closed、上游收不到请求，退避后恢复，`/healthz` 报告状态与重启次数，关停后不留子进程。")
 	local := startFake(t, "local")

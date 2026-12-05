@@ -101,6 +101,7 @@ func postJSON(t *testing.T, url string, headers map[string]string, body any) Res
 }
 
 func TestG8Compat(t *testing.T) {
+	t.Parallel()
 	rep := newReport(t, "G8-compat", "G8 协议适配（Anthropic Messages & OpenAI Responses）",
 		"验证 `/v1/messages`、`/v1/messages/count_tokens`、`/v1/responses` 的非流式/流式、thinking、tool_calls、别名路由、`system_prompt`/`extra_body` 注入及限额与 `request_log`。")
 

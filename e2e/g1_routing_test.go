@@ -47,6 +47,7 @@ redaction:
 `
 
 func TestG1Routing(t *testing.T) {
+	t.Parallel()
 	rep := newReport(t, "G1-routing", "G1 个人模式路由",
 		"两个假提供方：`local`（本地目标，托管分类器 small、备用 backup）与 `cloud`（外部目标，强模型 strong）。默认组 `order: [cloud/strong, local/backup]`，三条规则：闲聊意图 → local/small，估算 token > 3000 → cloud/strong，多步推理/长文意图 → cloud/strong。")
 	local := startFake(t, "local")

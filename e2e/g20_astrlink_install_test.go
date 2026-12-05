@@ -20,6 +20,7 @@ import (
 )
 
 func TestG20AstrlinkInstall(t *testing.T) {
+	t.Parallel()
 	rep := newReport(t, "G20-astrlink-install", "G20 AstrLink NER 一键安装与配置",
 		"验证管理台 /admin/api/redaction/astrlink 状态查询、一键下载插件/ORT/模型并自动写入 config.yaml 的完整端到端流程。")
 
