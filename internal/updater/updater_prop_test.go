@@ -133,7 +133,9 @@ func TestProp_SupervisorConfigIgnoresUnknownFields(t *testing.T) {
 		unknown := func(label, indent string) string {
 			var b strings.Builder
 			for i, k := 0, rapid.IntRange(0, 2).Draw(t, label); i < k; i++ {
-				key := "future_" + rapid.StringMatching(`[a-z]{1,6}`).Draw(t, label+"key")
+				// the label keeps the top and tail keys (same level) apart: YAML
+				// rejects a key defined twice in one mapping
+				key := "future_" + label + "_" + rapid.StringMatching(`[a-z]{1,6}`).Draw(t, label+"key")
 				val := rapid.SampledFrom([]string{"true", "42", "\"x\"", "[1, 2]", "\n" + indent + "  nested: 1"}).Draw(t, label+"val")
 				fmt.Fprintf(&b, "%s%s_%d: %s\n", indent, key, i, val)
 			}
