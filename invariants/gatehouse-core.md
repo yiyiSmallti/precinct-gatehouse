@@ -10,16 +10,18 @@ config、plugin、oai、compat、provider、live、logfmt、api，以及 `plugin
 - **仅测试未证伪**：随机/属性测试或 fuzz 未发现违反。
 - **设计如此**：不变量不成立，但注释/文档表明是有意行为。
 - **未处理**：识别了但没有验证。
+- **已修复（反例测试转正）**：原反例已修复，反例测试从 `invariants_cex` 标签文件移到普通的 `*_invariant_fixed_test.go`，随普通测试运行。
 
 运行：
 - 普通（应全绿）：`go test ./internal/redact/... ./internal/api/ ./internal/limit/ ./internal/token/ ./internal/keys/ ./internal/route/ -run 'Inv' -count=1`
-- 反例（应失败）：`go test -tags invariants_cex ./internal/redact/ ./internal/api/ ./internal/limit/ ./internal/token/ -run Cex -v`；
-  组织隔离反例在 e2e：`go test -tags invariants_cex ./e2e/ -run TestCexOrgPrincipalIDCollision -v`（会先构建二进制，约 8s）
+- 已修复的反例（普通测试，应全绿）：`go test ./internal/redact/ ./internal/api/ ./internal/limit/ ./internal/token/ ./internal/pipeline/ -run 'Cex|OrgPrincipal|Interleaved' -v`；
+  组织隔离在 e2e：`go test ./e2e/ -run TestCexOrgPrincipalIDCollision -v`（会先构建二进制，约 8s）
+- 仍需标签的用例（按设计不修，应失败）：`go test -tags invariants_cex ./internal/api/ -run TestCexOutboundImageURLQuery -v`（图片 URL 查询串原样发出，见 INV-P4）
 - fuzz：`go test ./internal/redact/rules/ -run '^$' -fuzz FuzzInvScopeEquivalence -fuzztime 90s`；
   `go test ./internal/token/ -run '^$' -fuzz FuzzInvTokenVerify -fuzztime 45s`
 - 形式化：见 `invariants/proofs/gatehouse-core/README.md`（TLC 两个配置 + Z3 脚本）
 
-统计：共 54 条。已证明 4，反例 12（对应 13 个反例编号，CEX-R7 并入 CEX-P1），仅测试未证伪 34，设计如此 1，未处理 3。
+统计：共 54 条。已证明 4，已修复（反例测试转正）13（原反例 12 条 + 原“设计如此”的 INV-R16；对应 13 个反例编号，CEX-R7 并入 CEX-P1），仅测试未证伪 34，未处理 3。
 
 ## 一、脱敏引擎 redact
 
@@ -82,7 +84,7 @@ config、plugin、oai、compat、provider、live、logfmt、api，以及 `plugin
 | INV-L3 | 计数快照非负；release 幂等 | limit.go release | 同上 | 仅测试未证伪 | 同上 | — |
 | INV-L4 | 串行且时钟单调时，每日接纳数 ≤ RPD（含跨午夜） | limit.go:79-131 ensureDay、147-200 | TLC（serial 配置，忠实小模型）+ 真实代码随机测试 | 仅测试未证伪 | invariants/proofs/gatehouse-core/limit/LimiterDay_serial.cfg（无错误，353 状态）；`TestInvLimiterRandomMonotonic` | 小模型穷举，不算完整证明 |
 | INV-L5 | RPM 拒绝时 Retry-After ∈ [1,60]，且等够 Retry-After 后最老槽位一定被释放 | limit.go:166-176、349-359 | Z3（无界整数，忠实建模 Go 截断除法） | 已证明（前提 t0≤now） | invariants/proofs/gatehouse-core/limit/retry_after_z3.py | 去掉 t0≤now 时可到 61s（低影响） |
-| INV-L6 | 锁外取时间、请求交错时，每日接纳数 ≤ RPD | limit.go:79-131（重载时 todayReserved 置 0）、147-157（日期回拨分支） | TLC（concurrent 配置）找反例 → 回到真实代码 | 已修复（反例测试转正） | internal/limit/gatehouse_invariant_fixed_test.go `TestCexRPDOverAdmitAcrossMidnight`、`TestInvLimiterRPDInterleavedMidnight`（随机交错，旧代码 trial 0 即失败） | RPD=1，午夜附近一个晚到请求让第 2 天接纳 2 次 → CEX-L1；修复：keyState 的日期只前进；预留按天记录（reserved[day]），过去日期的晚到请求用 request_log 计数+该日预留判定、不切换状态；非当前日的可计数完成保持预留（偏严）；TLA+ 修复后模型未重跑 |
+| INV-L6 | 锁外取时间、请求交错时，每日接纳数 ≤ RPD | limit.go:79-131（重载时 todayReserved 置 0）、147-157（日期回拨分支） | TLC（concurrent 配置）找反例 → 回到真实代码 | 已修复（反例测试转正） | internal/limit/gatehouse_invariant_fixed_test.go `TestCexRPDOverAdmitAcrossMidnight`、`TestInvLimiterRPDInterleavedMidnight`（随机交错，旧代码 trial 0 即失败） | RPD=1，午夜附近一个晚到请求让第 2 天接纳 2 次 → CEX-L1；修复：keyState 的日期只前进；预留按天记录（reserved[day]），过去日期的晚到请求用 request_log 计数+该日预留判定、不切换状态；非当前日的可计数完成与状态前进时旧日的内存完成数转为该日预留（request_log 行在 release 后才写，偏严）；修复后模型 invariants/proofs/gatehouse-core/limit/LimiterDayFixed.tla 两个配置 TLC 无错误 |
 
 ## 六、令牌 token
 

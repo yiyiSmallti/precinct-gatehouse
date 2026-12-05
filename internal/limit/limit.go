@@ -38,12 +38,15 @@ type keyState struct {
 	rpm        []time.Time
 	day        string // only moves forward
 	todayCount int
+	loaded     int // todayCount as loaded from request_log
 	// reserved counts admitted requests per day that are not in todayCount:
 	// those in flight and, for a day other than `day`, those that finished
-	// countable while the state was on another day (they reach request_log
-	// only after release, so they stay reserved; counting them twice only
-	// makes a past day stricter). Kept per day so that a request of a past
-	// day never makes the state forget the current day's requests in flight.
+	// countable but may not be in request_log yet (pipeline writes the row
+	// after release): ones that finished while the state was on another
+	// day, and the day's in-memory completions when the state moves on.
+	// Counting them again once their rows land only makes a past day
+	// stricter. Kept per day so that a request of a past day never makes the
+	// state forget the current day's requests in flight.
 	reserved    map[string]int
 	initialized bool
 
@@ -135,18 +138,30 @@ func (l *Limiter) ensureDay(keyID, day string) (pastCount int, past bool, err er
 		return count, true, nil
 	}
 	if !ks.initialized || ks.day != day {
-		// reservations of days before the previous one have no stragglers left
-		for d := range ks.reserved {
-			if d < ks.day {
-				delete(ks.reserved, d)
-			}
-		}
+		ks.leaveDay()
 		ks.day = day
-		ks.todayCount = count
+		ks.todayCount, ks.loaded = count, count
 		ks.tokToday, ks.tokMonth, ks.tokTotal = tokToday, tokMonth, tokTotal
 		ks.initialized = true
 	}
 	return 0, false, nil
+}
+
+// leaveDay prepares the state to move past its day: the day's completions
+// counted in memory since the load become reservations of that day, and
+// reservations of earlier days (no stragglers left) are dropped.
+func (ks *keyState) leaveDay() {
+	if !ks.initialized {
+		return
+	}
+	for d := range ks.reserved {
+		if d < ks.day {
+			delete(ks.reserved, d)
+		}
+	}
+	if done := ks.todayCount - ks.loaded; done > 0 {
+		ks.reserved[ks.day] += done
+	}
 }
 
 // Acquire checks concurrency → RPM → RPD → token quotas and admits one
@@ -183,8 +198,9 @@ func (l *Limiter) Acquire(keyID string, lim keys.Limits, now time.Time) (func(co
 		if len(ks.day) < 7 || ks.day[:7] != day[:7] {
 			ks.tokMonth = 0
 		}
+		ks.leaveDay()
 		ks.day = day
-		ks.todayCount = 0
+		ks.todayCount, ks.loaded = 0, 0
 		ks.tokToday = 0
 	}
 
