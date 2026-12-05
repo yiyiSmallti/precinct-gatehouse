@@ -600,7 +600,7 @@ var thinkingFields = []string{"reasoning_content", "reasoning", "thinking"}
 
 // walkRequest applies fn to every text the redaction scope covers: message
 // text (system, user, assistant history, tool results), tool-call arguments in
-// history, and tool descriptions. Model ids, message ids, tool names and image
+// history, tool descriptions and the predicted output (prediction.content). Model ids, message ids, tool names and image
 // data are left alone.
 func walkRequest(req oai.Object, fnKeep func(string, int) (string, error)) error {
 	fn := func(s string) (string, error) { return fnKeep(s, 0) }
@@ -663,6 +663,39 @@ func walkRequest(req oai.Object, fnKeep func(string, int) (string, error)) error
 				if err := redactSchemaText(params, fn); err != nil {
 					return err
 				}
+			}
+		}
+	}
+	return redactPrediction(req, fn)
+}
+
+// redactPrediction covers the Predicted Outputs field: prediction.content is
+// text the client sends to the model (usually the file being edited), as a
+// string or as text parts, so it carries the same data as message text.
+func redactPrediction(req oai.Object, fn func(string) (string, error)) error {
+	p, ok := req["prediction"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	switch c := p["content"].(type) {
+	case string:
+		s, err := fn(c)
+		if err != nil {
+			return err
+		}
+		p["content"] = s
+	case []any:
+		for _, part := range c {
+			po, ok := part.(map[string]any)
+			if !ok {
+				continue
+			}
+			if t, ok := po["text"].(string); ok {
+				s, err := fn(t)
+				if err != nil {
+					return err
+				}
+				po["text"] = s
 			}
 		}
 	}
