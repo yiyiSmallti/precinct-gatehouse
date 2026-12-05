@@ -307,9 +307,10 @@ func TestProp_AnthropicStreamReassemblesParallelToolCalls(t *testing.T) {
 }
 
 // TestProp_AnthropicStreamLateToolNames: the late-name class of 64101b5,
-// which was fixed for /v1/responses only, applied to /v1/messages.
+// which was fixed for /v1/responses only, applied to /v1/messages (found by
+// this test: a call whose id and name came after its first fragment got a
+// tool_use block with id "" and name "").
 func TestProp_AnthropicStreamLateToolNames(t *testing.T) {
-	t.Skip("NEW BUG: AnthropicTranslator.OnChunk sends content_block_start for a tool call on its first fragment, so a call whose id/name arrive in a later chunk is announced with id \"\" and name \"\" (the 64101b5 fix exists only in the Responses translator); counterexample: one call tool_a with all arguments in chunk 1 {index:0, function:{arguments:\"{\\\"k\\\":0,\\\"v\\\":\\\"\\\"}\"}} and id/name in chunk 2 {index:0, id:\"call_0\", function:{name:\"tool_a\"}} -> tool_use block id \"\" name \"\"")
 	rapid.Check(t, func(t *rapid.T) {
 		calls, chunks := genStreamCalls(t, true)
 		checkAnthropicStream(t, calls, chunks)

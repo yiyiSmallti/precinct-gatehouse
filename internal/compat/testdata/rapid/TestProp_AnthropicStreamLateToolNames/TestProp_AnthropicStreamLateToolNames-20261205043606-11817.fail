@@ -1,0 +1,38 @@
+# 2026/12/05 04:36:06.902597 [TestProp_AnthropicStreamLateToolNames] [rapid] draw calls: 1
+# 2026/12/05 04:36:06.902620 [TestProp_AnthropicStreamLateToolNames] [rapid] draw name0: "tool_a"
+# 2026/12/05 04:36:06.902625 [TestProp_AnthropicStreamLateToolNames] [rapid] draw val0: ""
+# 2026/12/05 04:36:06.902630 [TestProp_AnthropicStreamLateToolNames] [rapid] draw pieces0: 1
+# 2026/12/05 04:36:06.902631 [TestProp_AnthropicStreamLateToolNames] [rapid] draw nameAt0: 1
+# 2026/12/05 04:36:06.902633 [TestProp_AnthropicStreamLateToolNames] [rapid] draw pick: 0
+# 2026/12/05 04:36:06.902634 [TestProp_AnthropicStreamLateToolNames] [rapid] draw pick: 0
+# 2026/12/05 04:36:06.902635 [TestProp_AnthropicStreamLateToolNames] [rapid] draw group: 1
+# 2026/12/05 04:36:06.902639 [TestProp_AnthropicStreamLateToolNames] [rapid] draw group: 1
+# 2026/12/05 04:36:06.902646 [TestProp_AnthropicStreamLateToolNames] [rapid] draw textFirst: false
+# 2026/12/05 04:36:06.902824 [TestProp_AnthropicStreamLateToolNames] no tool_use block with id call_0: map[0:map[id: input:map[] name: type:tool_use]]
+# 
+v0.4.8#8693020441047646319
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
