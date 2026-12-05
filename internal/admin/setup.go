@@ -89,6 +89,13 @@ func (s *Server) completeSetup(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusConflict, "admin account already exists")
 		return
 	}
+	// setup.mu serializes setup attempts, so re-checking here makes the lockout
+	// check and recordFail below atomic with respect to other setup attempts.
+	now = time.Now()
+	if s.auth.isLocked(ip, now) {
+		writeJSONError(w, http.StatusTooManyRequests, "too many failed attempts")
+		return
+	}
 	code := strings.ToUpper(strings.TrimSpace(req.Code))
 	if s.setup.code == "" || subtle.ConstantTimeCompare([]byte(code), []byte(s.setup.code)) != 1 {
 		s.auth.recordFail(ip, now)

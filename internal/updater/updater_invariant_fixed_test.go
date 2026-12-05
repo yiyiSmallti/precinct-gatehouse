@@ -1,9 +1,6 @@
-//go:build invariants_cex
-
 package updater
 
-// 反例测试：在当前代码上应当失败。
-// 运行：go test -tags invariants_cex -run InvariantCEX -count=1 ./internal/updater/
+// 原反例测试（CEX-U1、CEX-U2），修复后转为普通测试。
 
 import (
 	"context"

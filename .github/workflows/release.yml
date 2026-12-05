@@ -138,17 +138,10 @@ jobs:
           fi
 
           BINARY_SHA256="$(sha256sum dist/stage/gatehouse | awk '{print $1}')"
-          printf '%s  gatehouse\n' "${BINARY_SHA256}" > dist/stage/SHA256SUMS
 
           SIGNED="false"
-          TAR_FILES=(gatehouse SHA256SUMS RELEASE_META)
           if [ -n "${UPDATER_SIGNING_KEY}" ]; then
-            go run ./cmd/gatehouse update sign \
-              --key-env UPDATER_SIGNING_KEY \
-              --out dist/stage/SIGNATURE \
-              dist/stage/SHA256SUMS
             SIGNED="true"
-            TAR_FILES+=(SIGNATURE)
           fi
 
           jq -n \
@@ -168,6 +161,24 @@ jobs:
               binary_sha256: $binary_sha256,
               signed: $signed
             }' > dist/stage/RELEASE_META
+
+          # SHA256SUMS lists RELEASE_META as well, so the Ed25519 signature over
+          # SHA256SUMS also authenticates the release version (required by the
+          # built-in updater when require_signature is enabled).
+          META_SHA256="$(sha256sum dist/stage/RELEASE_META | awk '{print $1}')"
+          {
+            printf '%s  gatehouse\n' "${BINARY_SHA256}"
+            printf '%s  RELEASE_META\n' "${META_SHA256}"
+          } > dist/stage/SHA256SUMS
+
+          TAR_FILES=(gatehouse SHA256SUMS RELEASE_META)
+          if [ "${SIGNED}" = "true" ]; then
+            go run ./cmd/gatehouse update sign \
+              --key-env UPDATER_SIGNING_KEY \
+              --out dist/stage/SIGNATURE \
+              dist/stage/SHA256SUMS
+            TAR_FILES+=(SIGNATURE)
+          fi
 
           TARBALL_NAME="gatehouse_${VERSION}_linux_amd64.tar.gz"
           tar -C dist/stage -czf "dist/${TARBALL_NAME}" "${TAR_FILES[@]}"

@@ -119,6 +119,13 @@ type authStore struct {
 	mu       sync.Mutex
 	sessions map[string]session
 	fails    map[string][]time.Time
+	attempts map[string]*ipAttemptLock
+}
+
+// ipAttemptLock is a reference-counted per-IP mutex (see lockAttempts).
+type ipAttemptLock struct {
+	mu   sync.Mutex
+	refs int
 }
 
 func newAuthStore(ttl time.Duration) *authStore {
@@ -160,6 +167,35 @@ func (a *authStore) recordFail(ip string, now time.Time) {
 	cutoff := now.Add(-time.Minute)
 	ts := append(pruneTimes(a.fails[ip], cutoff), now)
 	a.fails[ip] = ts
+}
+
+// lockAttempts serializes credential evaluation per client IP so that the
+// lockout check, the (slow) credential check and recording the failure act as
+// one step: concurrent attempts from one IP cannot all pass isLocked before any
+// failure is recorded. The returned func releases the lock.
+func (a *authStore) lockAttempts(ip string) func() {
+	a.mu.Lock()
+	if a.attempts == nil {
+		a.attempts = map[string]*ipAttemptLock{}
+	}
+	l := a.attempts[ip]
+	if l == nil {
+		l = &ipAttemptLock{}
+		a.attempts[ip] = l
+	}
+	l.refs++
+	a.mu.Unlock()
+
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		a.mu.Lock()
+		l.refs--
+		if l.refs == 0 {
+			delete(a.attempts, ip)
+		}
+		a.mu.Unlock()
+	}
 }
 
 func (a *authStore) clearFails(ip string) {
@@ -281,9 +317,13 @@ func clientIP(r *http.Request) string {
 		if rip := strings.TrimSpace(r.Header.Get("X-Real-IP")); rip != "" {
 			return rip
 		}
+		// Use the right-most X-Forwarded-For entry: it is the address the trusted
+		// loopback proxy appended. Entries to its left are supplied by the client
+		// and must not key the login lockout.
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			if first, _, _ := strings.Cut(xff, ","); strings.TrimSpace(first) != "" {
-				return strings.TrimSpace(first)
+			parts := strings.Split(xff, ",")
+			if last := strings.TrimSpace(parts[len(parts)-1]); last != "" {
+				return last
 			}
 		}
 	}
