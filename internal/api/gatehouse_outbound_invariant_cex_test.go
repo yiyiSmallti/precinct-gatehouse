@@ -55,3 +55,24 @@ func TestCexOutboundUncoveredSlots(t *testing.T) {
 		}
 	}
 }
+
+// CEX-M1：上游 usage 原样入账，不钳制负数。返回负 prompt_tokens 的上游（故障或不可信的
+// BYO/本地服务）会让 Meter.TokensUsed 变小，令牌的 max_tokens 预算可被“回充”。
+func TestCexMeterAcceptsNegativeUsage(t *testing.T) {
+	env := newOutboundEnv(t, "")
+	claims, err := env.srv.Pipeline.Tokens.Verify(env.tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := map[string]any{"model": "main", "messages": []any{map[string]any{"role": "user", "content": "hi"}}}
+	env.post(t, "/v1/chat/completions", req, nil)
+	before, _ := env.srv.Pipeline.Meter.TokensUsed(claims.ID)
+	env.mu.Lock()
+	env.usage = map[string]any{"prompt_tokens": -1000000, "completion_tokens": 1, "total_tokens": 1}
+	env.mu.Unlock()
+	env.post(t, "/v1/chat/completions", req, nil)
+	after, _ := env.srv.Pipeline.Meter.TokensUsed(claims.ID)
+	if after < before {
+		t.Fatalf("metered usage went backwards: %d -> %d", before, after)
+	}
+}

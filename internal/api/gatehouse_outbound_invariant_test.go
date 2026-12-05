@@ -29,6 +29,7 @@ type outboundEnv struct {
 	mu     sync.Mutex
 	bodies [][]byte
 	reply  func(body []byte) string // 上游回复的 assistant content
+	usage  map[string]any           // 上游回复的 usage（nil 用默认值）
 }
 
 func (e *outboundEnv) take() [][]byte {
@@ -47,14 +48,18 @@ func newOutboundEnv(t *testing.T, redactionYAML string) *outboundEnv {
 		env.mu.Lock()
 		env.bodies = append(env.bodies, b)
 		reply := env.reply
+		usage := env.usage
 		env.mu.Unlock()
+		if usage == nil {
+			usage = map[string]any{"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+		}
 		content := "ok"
 		if reply != nil {
 			content = reply(b)
 		}
 		resp := map[string]any{"id": "c1", "object": "chat.completion", "choices": []any{map[string]any{"index": 0,
 			"message": map[string]any{"role": "assistant", "content": content}, "finish_reason": "stop"}},
-			"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}}
+			"usage": usage}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
 	}))
@@ -240,6 +245,27 @@ func TestInvRestoreScopedToSession(t *testing.T) {
 	rec = env.post(t, "/v1/chat/completions", other, map[string]string{"X-Gatehouse-Session": "s2"})
 	if strings.Contains(rec.Body.String(), "13800138000") {
 		t.Fatalf("session s1's value restored into session s2: %s", rec.Body.String())
+	}
+}
+
+// INV-M1：正常 usage 下，令牌累计用量（Meter.TokensUsed，个人模式预算 max_tokens 依据）单调不减。
+func TestInvMeterTokensUsedMonotonic(t *testing.T) {
+	env := newOutboundEnv(t, "")
+	claims, err := env.srv.Pipeline.Tokens.Verify(env.tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := int64(-1)
+	for i := 0; i < 20; i++ {
+		env.post(t, "/v1/chat/completions", map[string]any{"model": "main", "messages": []any{map[string]any{"role": "user", "content": "hi"}}}, nil)
+		n, err := env.srv.Pipeline.Meter.TokensUsed(claims.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n < prev {
+			t.Fatalf("TokensUsed decreased: %d -> %d", prev, n)
+		}
+		prev = n
 	}
 }
 
