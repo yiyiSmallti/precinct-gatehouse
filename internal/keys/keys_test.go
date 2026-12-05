@@ -172,3 +172,33 @@ func TestEncryptedKeySecretPersistenceAndGracefulFallback(t *testing.T) {
 		t.Fatalf("expected ErrNotFound for missing id, got %v", err)
 	}
 }
+
+// INV-K5：expires_at 是 Unix 时间，0 表示永不过期；负值以前会被当成“不过期”。
+func TestNegativeExpiresAtRejected(t *testing.T) {
+	db, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer db.Close()
+	s := NewStore(db)
+	defer s.Close()
+
+	if _, _, err := s.Create(CreateOpts{Name: "neg", ExpiresAt: -1}); err == nil {
+		t.Fatal("Create with expires_at=-1 succeeded")
+	}
+	if _, err := s.Import("sk-"+strings.Repeat("a", 30), CreateOpts{Name: "neg", ExpiresAt: -1}); err == nil {
+		t.Fatal("Import with expires_at=-1 succeeded")
+	}
+	_, k, err := s.Create(CreateOpts{Name: "ok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	neg := int64(-5)
+	if _, err := s.Update(k.ID, Patch{ExpiresAt: &neg}); err == nil {
+		t.Fatal("Update to expires_at=-5 succeeded")
+	}
+	zero := int64(0)
+	if _, err := s.Update(k.ID, Patch{ExpiresAt: &zero}); err != nil {
+		t.Fatalf("Update to expires_at=0 (never) failed: %v", err)
+	}
+}
