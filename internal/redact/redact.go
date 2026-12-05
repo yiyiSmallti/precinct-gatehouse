@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -81,6 +82,10 @@ type Engine struct {
 	// Cache holds detector plugin results; callers that rebuild the engine on
 	// reload pass the previous one on, like Vault.
 	Cache *DetectCache
+	// local caches the built-in rule and dictionary findings per text. It
+	// belongs to this engine alone: its results depend on the engine's
+	// internal domains and terms, so a reload starts a new one.
+	local *DetectCache
 }
 
 // New builds the engine. `external` are the running detector plugins and
@@ -88,7 +93,8 @@ type Engine struct {
 func New(cfg config.Redaction, external []ExternalDetector, missing []string) (*Engine, error) {
 	vaultTTL := cfg.VaultTTL.D(24 * time.Hour)
 	e := &Engine{cfg: cfg, rules: rules.New(cfg.InternalDomains), never: map[string]bool{}, external: external, missing: missing,
-		vaultTTL: vaultTTL, Vault: NewVault(vaultTTL), Cache: NewDetectCache(DefaultDetectCacheEntries)}
+		vaultTTL: vaultTTL, Vault: NewVault(vaultTTL), Cache: NewDetectCache(DefaultDetectCacheEntries),
+		local: NewDetectCache(DefaultDetectCacheEntries)}
 	var terms []string
 	for _, t := range cfg.Terms {
 		if t = strings.TrimSpace(t); t != "" {
@@ -295,32 +301,59 @@ func (e *Engine) detect(ctx context.Context, text string, run *detectRun) ([]Fin
 	return out, true, nil
 }
 
-func (e *Engine) detectSegment(ctx context.Context, text string, run *detectRun) ([]Finding, error) {
+// localCacheMin is the shortest text whose built-in findings are cached:
+// shorter texts are scanned again faster than they are hashed and looked up.
+const localCacheMin = 64
+
+// detectLocal runs the built-in rules and the dictionary on text. The result
+// is shared with the cache and must not be modified.
+func (e *Engine) detectLocal(text string) []Finding {
+	var key [32]byte
+	cache := e.local != nil && len(text) >= localCacheMin
+	if cache {
+		key = e.local.key("", text)
+		if fs, ok := e.local.get(key); ok {
+			return fs
+		}
+	}
 	var all []Finding
 	for _, f := range e.rules.Detect(text) {
 		all = append(all, Finding{Kind: f.Kind, Start: f.Start, End: f.End, Source: SourceRules})
 	}
-	// case-insensitive for ASCII; fall back to exact matching when lower-casing
-	// would shift byte offsets
-	lower, fold := rules.LowerSameOffsets(text)
-	if !fold {
-		lower = text
-	}
-	for _, t := range e.terms {
-		lt := t
-		if fold && len(strings.ToLower(t)) == len(t) {
-			lt = strings.ToLower(t)
+	if len(e.terms) > 0 {
+		// case-insensitive for ASCII; fall back to exact matching when lower-casing
+		// would shift byte offsets
+		lower, fold := rules.LowerSameOffsets(text)
+		if !fold {
+			lower = text
 		}
-		for off := 0; ; {
-			i := strings.Index(lower[off:], lt)
-			if i < 0 {
-				break
+		for _, t := range e.terms {
+			lt := t
+			if fold && len(strings.ToLower(t)) == len(t) {
+				lt = strings.ToLower(t)
 			}
-			s := off + i
-			all = append(all, Finding{Kind: Term, Start: s, End: s + len(lt), Source: SourceDictionary})
-			off = s + len(lt)
+			for off := 0; ; {
+				i := strings.Index(lower[off:], lt)
+				if i < 0 {
+					break
+				}
+				s := off + i
+				all = append(all, Finding{Kind: Term, Start: s, End: s + len(lt), Source: SourceDictionary})
+				off = s + len(lt)
+			}
 		}
 	}
+	all = slices.Clip(all)
+	if cache {
+		e.local.put(key, all)
+	}
+	return all
+}
+
+func (e *Engine) detectSegment(ctx context.Context, text string, run *detectRun) ([]Finding, error) {
+	local := e.detectLocal(text)
+	all := make([]Finding, len(local), len(local)+4)
+	copy(all, local)
 	for _, d := range e.external {
 		name := d.Name()
 		if _, ok := run.degraded[name]; ok {
