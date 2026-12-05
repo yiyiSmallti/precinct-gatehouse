@@ -71,7 +71,7 @@ config、plugin、oai、compat、provider、live、logfmt、api，以及 `plugin
 | 编号 | 陈述 | 出处 | 方法 | 状态 | 证据 | 反例摘要 |
 |---|---|---|---|---|---|---|
 | INV-M1 | 正常 usage 下，令牌累计用量 TokensUsed 单调不减 | meter.go:46 Add、63 TokensUsed | 端到端测试 | 仅测试未证伪 | `TestInvMeterTokensUsedMonotonic` | — |
-| INV-M2 | 对任意上游 usage，TokensUsed 单调不减（max_tokens 预算不可回充） | meter.go:46/63；pipeline.go:764-773（usage 原样入账）、369-377（预算检查） | 真实 Server 复现 | **反例** | `TestCexMeterAcceptsNegativeUsage` | 上游返回 prompt_tokens=-1000000 后用量从 12 变为 -999987 → CEX-M1 |
+| INV-M2 | 对任意上游 usage，TokensUsed 单调不减（max_tokens 预算不可回充） | meter.go:46/63；pipeline.go:764-773（usage 原样入账）、369-377（预算检查） | 真实 Server 复现 | 已修复（反例测试转正） | internal/api/gatehouse_outbound_invariant_fixed_test.go `TestCexMeterAcceptsNegativeUsage` | 上游返回 prompt_tokens=-1000000 后用量从 12 变为 -999987 → CEX-M1；修复：oai.UsageOf 把负的用量计数钳到 0（计量、路由用量池、审计、客户端 usage 都从这里取），meter.Add 再兜底钳制 token 与费用 |
 
 ## 五、限流 limit
 
@@ -82,7 +82,7 @@ config、plugin、oai、compat、provider、live、logfmt、api，以及 `plugin
 | INV-L3 | 计数快照非负；release 幂等 | limit.go release | 同上 | 仅测试未证伪 | 同上 | — |
 | INV-L4 | 串行且时钟单调时，每日接纳数 ≤ RPD（含跨午夜） | limit.go:79-131 ensureDay、147-200 | TLC（serial 配置，忠实小模型）+ 真实代码随机测试 | 仅测试未证伪 | invariants/proofs/gatehouse-core/limit/LimiterDay_serial.cfg（无错误，353 状态）；`TestInvLimiterRandomMonotonic` | 小模型穷举，不算完整证明 |
 | INV-L5 | RPM 拒绝时 Retry-After ∈ [1,60]，且等够 Retry-After 后最老槽位一定被释放 | limit.go:166-176、349-359 | Z3（无界整数，忠实建模 Go 截断除法） | 已证明（前提 t0≤now） | invariants/proofs/gatehouse-core/limit/retry_after_z3.py | 去掉 t0≤now 时可到 61s（低影响） |
-| INV-L6 | 锁外取时间、请求交错时，每日接纳数 ≤ RPD | limit.go:79-131（重载时 todayReserved 置 0）、147-157（日期回拨分支） | TLC（concurrent 配置）找反例 → 回到真实代码 | **反例** | LimiterDay_concurrent.cfg（深度 10）；internal/limit/gatehouse_invariant_cex_test.go `TestCexRPDOverAdmitAcrossMidnight` | RPD=1，午夜附近一个晚到请求让第 2 天接纳 2 次 → CEX-L1 |
+| INV-L6 | 锁外取时间、请求交错时，每日接纳数 ≤ RPD | limit.go:79-131（重载时 todayReserved 置 0）、147-157（日期回拨分支） | TLC（concurrent 配置）找反例 → 回到真实代码 | 已修复（反例测试转正） | internal/limit/gatehouse_invariant_fixed_test.go `TestCexRPDOverAdmitAcrossMidnight`、`TestInvLimiterRPDInterleavedMidnight`（随机交错，旧代码 trial 0 即失败） | RPD=1，午夜附近一个晚到请求让第 2 天接纳 2 次 → CEX-L1；修复：keyState 的日期只前进；预留按天记录（reserved[day]），过去日期的晚到请求用 request_log 计数+该日预留判定、不切换状态；非当前日的可计数完成保持预留（偏严）；TLA+ 修复后模型未重跑 |
 
 ## 六、令牌 token
 
@@ -93,7 +93,7 @@ config、plugin、oai、compat、provider、live、logfmt、api，以及 `plugin
 | INV-T3 | 被接受的令牌与某个已签发令牌逐字节相同（签名不可绕过、畸形输入不 panic） | token.go:137-170 | fuzz 45s（约 71 万次）+ 变异测试 | 仅测试未证伪 | `FuzzInvTokenVerify`、`TestInvTokenMutationsRejected` | — |
 | INV-T4 | 吊销立即生效 | token.go:172 Revoke | 测试 | 仅测试未证伪 | `TestInvTokenRevocation` | — |
 | INV-T5 | 受限 scope 下 AllowsModel 是精确成员判定 | token.go:235 | 属性测试 | 仅测试未证伪 | `TestInvAllowsModelExact` | — |
-| INV-T6 | 只有本地个人令牌 exp=0（永不过期）；签发的令牌都有有限寿命 | token.go:52 注释（“0 = never (only the local personal token)”）、116-118（仅 ttl>0 写 exp）；cmd/gatehouse/main.go:534-561 | 真实代码复现 | **反例** | internal/token/gatehouse_invariant_cex_test.go `TestCexNegativeTTLNeverExpires` | `Issue("ops", -1h)` 得到永不过期令牌；CLI `--ttl -1h` 可达 → CEX-T1 |
+| INV-T6 | 只有本地个人令牌 exp=0（永不过期）；签发的令牌都有有限寿命 | token.go:52 注释（“0 = never (only the local personal token)”）、116-118（仅 ttl>0 写 exp）；cmd/gatehouse/main.go:534-561 | 真实代码复现 | 已修复（反例测试转正） | internal/token/gatehouse_invariant_fixed_test.go `TestCexNegativeTTLNeverExpires` | `Issue("ops", -1h)` 得到永不过期令牌；CLI `--ttl -1h` 可达 → CEX-T1；修复：Issue 拒绝负 ttl（CLI `--ttl -1h` 报错）；ttl=0 仍是永不过期（本地个人令牌） |
 
 ## 七、API key keys
 
