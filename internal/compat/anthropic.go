@@ -350,7 +350,7 @@ type AnthropicTranslator struct {
 
 	blockIdx      int
 	openKind      string
-	openTools     map[int]int
+	openTools     map[int]*anthropicTool
 	openToolOrder []int
 	stopReason    string
 	usage         oai.Usage
@@ -480,14 +480,49 @@ func (t *AnthropicTranslator) closeBlock(w http.ResponseWriter) {
 	t.openKind = ""
 }
 
+// anthropicTool is a streamed tool call. Its tool_use block starts once both
+// its id and name are known, since a client cannot answer a tool_use without
+// them; arguments that arrive earlier are held and sent as one delta then.
+type anthropicTool struct {
+	block   int // the tool_use block's index once started, else -1
+	id      string
+	name    string
+	pending strings.Builder
+}
+
+func (t *AnthropicTranslator) announceTool(w http.ResponseWriter, st *anthropicTool) {
+	t.blockIdx++
+	st.block = t.blockIdx
+	t.emitEvent(w, "content_block_start", map[string]any{
+		"index": st.block,
+		"content_block": map[string]any{
+			"type":  "tool_use",
+			"id":    st.id,
+			"name":  st.name,
+			"input": map[string]any{},
+		},
+	})
+	if st.pending.Len() > 0 {
+		t.emitEvent(w, "content_block_delta", map[string]any{
+			"index": st.block,
+			"delta": map[string]any{"type": "input_json_delta", "partial_json": st.pending.String()},
+		})
+		st.pending.Reset()
+	}
+}
+
 func (t *AnthropicTranslator) closeOpenTools(w http.ResponseWriter) {
 	for _, tcIdx := range t.openToolOrder {
-		bIdx, ok := t.openTools[tcIdx]
+		st, ok := t.openTools[tcIdx]
 		if !ok {
 			continue
 		}
+		if st.block < 0 {
+			// the stream ended before the id or name came: send what there is
+			t.announceTool(w, st)
+		}
 		t.emitEvent(w, "content_block_stop", map[string]any{
-			"index": bIdx,
+			"index": st.block,
 		})
 	}
 	t.openTools = nil
@@ -557,28 +592,32 @@ func (t *AnthropicTranslator) OnChunk(w http.ResponseWriter, chunk oai.Object) {
 			name := oai.Str(fn, "name")
 			args := oai.Str(fn, "arguments")
 			t.closeBlock(w)
-			bIdx, exists := t.openTools[tcIdx]
+			st, exists := t.openTools[tcIdx]
 			if !exists {
-				t.blockIdx++
-				bIdx = t.blockIdx
+				st = &anthropicTool{block: -1}
 				if t.openTools == nil {
-					t.openTools = map[int]int{}
+					t.openTools = map[int]*anthropicTool{}
 				}
-				t.openTools[tcIdx] = bIdx
+				t.openTools[tcIdx] = st
 				t.openToolOrder = append(t.openToolOrder, tcIdx)
-				t.emitEvent(w, "content_block_start", map[string]any{
-					"index": bIdx,
-					"content_block": map[string]any{
-						"type":  "tool_use",
-						"id":    id,
-						"name":  name,
-						"input": map[string]any{},
-					},
-				})
+			}
+			if st.id == "" {
+				st.id = id
+			}
+			if st.name == "" {
+				st.name = name
+			}
+			if st.block < 0 {
+				// the id or name may come after the first fragment (64101b5)
+				st.pending.WriteString(args)
+				if st.id != "" && st.name != "" {
+					t.announceTool(w, st)
+				}
+				continue
 			}
 			if args != "" {
 				t.emitEvent(w, "content_block_delta", map[string]any{
-					"index": bIdx,
+					"index": st.block,
 					"delta": map[string]any{"type": "input_json_delta", "partial_json": args},
 				})
 			}

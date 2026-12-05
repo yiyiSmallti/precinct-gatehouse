@@ -51,6 +51,7 @@ func g14DataURI(seed int64, payloadLen int) string {
 }
 
 func TestG14ToolImages(t *testing.T) {
+	t.Parallel()
 	rep := newReport(t, "G14-tool-images", "G14 工具图片与大 base64（issue #11）",
 		"本地目标开启 `mask` 脱敏。`/v1/responses` 一轮内 4 个并行工具调用分别以内容数组、单个图片对象、JSON 编码字符串、内嵌 data URI 文本返回图片，并带 Codex Desktop 的 `additional_tools` 输入项；另以 Chat Completions 发送夹着 ~3 MB base64 图片的文本。断言假上游收到的消息结构、脱敏结果与耗时。")
 	fake := startFake(t, "ds")

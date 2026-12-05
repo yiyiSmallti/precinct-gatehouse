@@ -7,6 +7,7 @@ package rules
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -52,10 +53,12 @@ var (
 var patterns = []pattern{
 	// Secrets first: they win overlaps.
 	{kind: Secret, re: regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`), scope: ifContains("PRIVATE KEY-----")},
-	{kind: Secret, re: regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`), scope: ifContains("eyJ")},
-	{kind: Secret, re: regexp.MustCompile(`\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|LTAI[0-9A-Za-z]{12,24}|AKID[0-9A-Za-z]{13,40}|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|glpat-[A-Za-z0-9_-]{20,})`),
-		scope: ifContains("sk-", "AKIA", "LTAI", "AKID", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "xoxa-", "xoxb-", "xoxp-", "xoxr-", "xoxs-", "AIza", "glpat-")},
-	{kind: Secret, re: regexp.MustCompile(`(?i)\bbearer\s+([A-Za-z0-9._~+/-]{20,}=*)`), group: 1, scope: ifContainsFold("bearer")},
+	anchoredPattern(pattern{kind: Secret, scope: wordStarts(false, "eyJ")},
+		`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`),
+	anchoredPattern(pattern{kind: Secret, scope: wordStarts(false, "sk-", "AKIA", "LTAI", "AKID", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "xoxa-", "xoxb-", "xoxp-", "xoxr-", "xoxs-", "AIza", "glpat-")},
+		`\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|LTAI[0-9A-Za-z]{12,24}|AKID[0-9A-Za-z]{13,40}|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|glpat-[A-Za-z0-9_-]{20,})`),
+	anchoredPattern(pattern{kind: Secret, group: 1, scope: wordStarts(true, "bearer")},
+		`(?i)\bbearer\s+([A-Za-z0-9._~+/-]{20,}=*)`),
 	{kind: Secret, re: regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:([^/\s@]{3,})@`), group: 1, scope: ifContainsAll("://", "@")},
 	secretKV,
 
@@ -104,14 +107,14 @@ func New(internalDomains []string) *Detector {
 
 // Detect returns non-overlapping findings ordered by position.
 func (d *Detector) Detect(text string) []Finding {
-	var out []Finding
+	// out holds the findings of the patterns run so far, sorted by start and
+	// non-overlapping, so a candidate is checked against it by binary search.
+	// A pattern's own matches never overlap one another; they are collected
+	// in pending (in position order) and merged into out after the pattern.
+	var out, pending []Finding
 	taken := func(s, e int) bool {
-		for _, f := range out {
-			if s < f.End && e > f.Start {
-				return true
-			}
-		}
-		return false
+		i := sort.Search(len(out), func(i int) bool { return out[i].End > s })
+		return i < len(out) && out[i].Start < e
 	}
 	sc := newScanText(text)
 	record := func(p pattern, m []int) {
@@ -133,14 +136,39 @@ func (d *Detector) Detect(text string) []Finding {
 			if taken(s, e) {
 				return
 			}
-			out = append(out, Finding{Kind: p.kind, Start: s, End: e})
+			pending = append(pending, Finding{Kind: p.kind, Start: s, End: e})
 		}
+	}
+	merge := func() {
+		if len(pending) == 0 {
+			return
+		}
+		if len(out) == 0 {
+			out, pending = pending, nil
+			return
+		}
+		merged := make([]Finding, 0, len(out)+len(pending))
+		i, j := 0, 0
+		for i < len(out) && j < len(pending) {
+			if pending[j].Start < out[i].Start {
+				merged = append(merged, pending[j])
+				j++
+			} else {
+				merged = append(merged, out[i])
+				i++
+			}
+		}
+		merged = append(merged, out[i:]...)
+		merged = append(merged, pending[j:]...)
+		out, pending = merged, pending[:0]
 	}
 	for _, p := range patterns {
 		sc.run(p, record)
+		merge()
 		if p.kind == Email {
 			// internal domains after e-mail so that addresses stay whole
 			sc.run(pattern{kind: Domain, re: d.domains, scope: domainRuns(d.suffix)}, record)
+			merge()
 		}
 	}
 	out = detectNumbers(text, out)

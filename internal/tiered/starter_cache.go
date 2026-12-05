@@ -692,7 +692,10 @@ func shrinkSystemMessages(existing, incoming []json.RawMessage) ([]json.RawMessa
 	if len(out) == 0 {
 		return nil, false, false
 	}
-	if systemMsgsEqual(existing, out) {
+	// A stored message still in the client's JSON form (another key order or
+	// spacing) is the same message as its re-encoded prefix, so it has not
+	// shrunk.
+	if systemMsgsNormalizedEqual(existing, out) {
 		return existing, false, true
 	}
 	return out, true, true

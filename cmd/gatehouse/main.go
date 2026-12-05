@@ -871,6 +871,11 @@ func apikeyCmd(args []string) error {
 	}
 	setFlags := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+	// --ttl 0 means never expires; a negative one used to fall through the
+	// "> 0" checks below and silently create a never-expiring key.
+	if *ttl < 0 {
+		return fmt.Errorf("apikey %s: --ttl must be >= 0 (0 = never expires)", sub)
+	}
 
 	cfg, err := load(*cfgPath)
 	if err != nil {

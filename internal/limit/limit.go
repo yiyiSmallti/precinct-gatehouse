@@ -14,6 +14,7 @@ import (
 
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/keys"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/oai"
+	"github.com/yiyiSmallti/precinct-gatehouse/internal/store"
 )
 
 // Error describes a rate-limit rejection.
@@ -74,14 +75,31 @@ type Limiter struct {
 	// write never lets a reload forget usage. They are lost only if the
 	// process exits before a retry succeeds.
 	unsaved map[string]map[string]int64
+	// charge is the prepared ledger write (see SetWriteDB).
+	charge *store.Stmt
 }
+
+const chargeSQL = `INSERT INTO key_token_usage(key_id, day, tokens) VALUES(?,?,?)
+		ON CONFLICT(key_id, day) DO UPDATE SET tokens = tokens + excluded.tokens`
 
 // New creates a Limiter backed by db for daily count initialization.
 func New(db *sql.DB) *Limiter {
-	return &Limiter{
+	l := &Limiter{
 		db:      db,
 		states:  map[string]*keyState{},
 		unsaved: map[string]map[string]int64{},
+	}
+	if db != nil {
+		l.charge = store.NewStmt(db, chargeSQL)
+	}
+	return l
+}
+
+// SetWriteDB sends the per-request ledger charges through w, e.g. a
+// store.OpenRelaxed handle on the same database. Call before use.
+func (l *Limiter) SetWriteDB(w *sql.DB) {
+	if l.db != nil && w != nil {
+		l.charge = store.NewStmt(w, chargeSQL)
 	}
 }
 
@@ -323,8 +341,7 @@ func (l *Limiter) flushUnsavedLocked(keyID string) {
 }
 
 func (l *Limiter) writeLedger(keyID, day string, tokens int64) error {
-	_, err := l.db.Exec(`INSERT INTO key_token_usage(key_id, day, tokens) VALUES(?,?,?)
-		ON CONFLICT(key_id, day) DO UPDATE SET tokens = tokens + excluded.tokens`, keyID, day, tokens)
+	_, err := l.charge.Exec(keyID, day, tokens)
 	return err
 }
 

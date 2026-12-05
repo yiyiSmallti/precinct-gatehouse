@@ -98,7 +98,8 @@ func NewRegistry(cfg *config.Config, resolve func(ref string) (string, error)) (
 			Name: pc.Name, BaseURL: baseURL, Target: pc.Target, Models: pc.Models, Pricing: pc.Pricing,
 			SystemPrompt: pc.SystemPrompt, ExtraBody: pc.ExtraBody, SSEKeepaliveSec: sseKeepaliveSec, key: key,
 			client: &http.Client{
-				Timeout: pc.Timeout.D(300 * time.Second),
+				Transport: upstreamTransport,
+				Timeout:   pc.Timeout.D(300 * time.Second),
 				// never follow redirects: a redirect could replay the request
 				// body to a host outside the provider's trust boundary
 				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -107,6 +108,18 @@ func NewRegistry(cfg *config.Config, resolve func(ref string) (string, error)) (
 	}
 	return r, nil
 }
+
+// upstreamTransport is http.DefaultTransport with a larger idle pool. The
+// default keeps 2 idle connections per host, so with more than 2 requests in
+// flight to one provider the extras were closed after each response and the
+// next request paid a new TCP and TLS handshake. It is shared by every
+// registry so a config reload keeps the warm connections.
+var upstreamTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConns = 512
+	t.MaxIdleConnsPerHost = 64
+	return t
+}()
 
 // SetTransport overrides the underlying HTTP RoundTripper for a named provider.
 func (r *Registry) SetTransport(name string, rt http.RoundTripper) {
