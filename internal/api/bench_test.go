@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/config"
@@ -310,4 +312,52 @@ func BenchmarkGatewayLoopback(b *testing.B) {
 			}
 		})
 	}
+}
+
+// BenchmarkGatewayLoopbackParallel is the loopback benchmark with many
+// clients at once, as on a shared gateway: the provider client's idle
+// connection pool decides whether upstream connections are reused.
+func BenchmarkGatewayLoopbackParallel(b *testing.B) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(benchNonStreamResp))
+	}))
+	b.Cleanup(up.Close)
+	g := newBenchGateway(b, "local", "off", up.URL+"/v1")
+	ts := httptest.NewUnstartedServer(g.handler)
+	ts.Start()
+	b.Cleanup(ts.Close)
+	body := benchPrompt(512, false)
+	tr := &http.Transport{MaxIdleConnsPerHost: 64}
+	b.Cleanup(tr.CloseIdleConnections)
+	client := &http.Client{Transport: tr}
+	var conns atomic.Int64
+	up.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	b.ReportAllocs()
+	b.SetParallelism(4) // 4×GOMAXPROCS concurrent clients
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/chat/completions", bytes.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+g.token)
+			resp, err := client.Do(req)
+			if err != nil {
+				b.Error(err)
+				return
+			}
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != 200 {
+				b.Errorf("status %d", resp.StatusCode)
+				return
+			}
+		}
+	})
+	b.StopTimer()
+	b.ReportMetric(float64(conns.Load())/float64(b.N), "upstream-conns/op")
 }
