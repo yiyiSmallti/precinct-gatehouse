@@ -2,7 +2,6 @@ package rules
 
 import (
 	"regexp"
-	"strings"
 	"unicode"
 	"unicode/utf8"
 )
@@ -68,52 +67,118 @@ func numberSeparator(r rune) bool {
 	return unicode.IsSpace(r) || zeroWidth(r) || numberDash(r)
 }
 
-// foldNumbers returns text with Unicode digits as ASCII, Unicode spaces as
-// ' ', dashes as '-', a dot between two digits as ' ', and zero-width
-// characters removed. Byte i of the result comes from text[start[i]:end[i]].
-// ok is false when nothing was folded.
-func foldNumbers(text string) (folded string, start, end []int, ok bool) {
-	need := false
-	for i := 0; i < len(text); i++ {
-		if text[i] >= utf8.RuneSelf || text[i] == '.' && i > 0 && isDigit(text[i-1]) {
-			need = true
-			break
+// numberRune reports whether r can be part of a number the number patterns
+// look for, in ASCII or once folded; afterDigit allows the X of an ID card.
+func numberRune(r rune, afterDigit bool) bool {
+	if r < utf8.RuneSelf {
+		return isDigit(byte(r)) || r == ' ' || r == '-' || r == '+' || r == '.' || afterDigit && (r == 'X' || r == 'x')
+	}
+	_, d := FoldDigit(r)
+	return d || zeroWidth(r) || numberDash(r) || unicode.IsSpace(r) || r == '\uff0e'
+}
+
+// numberSpan is a maximal run of numberRune characters in text.
+type numberSpan struct {
+	start, end int
+	digits     int  // decimal digits in any script
+	fold       bool // holds a character the ASCII patterns do not take
+}
+
+// numberSpans returns the runs that hold at least min digits.
+func numberSpans(text string, min int) []numberSpan {
+	var out []numberSpan
+	cur := numberSpan{start: -1}
+	prevDigit := false
+	flush := func(end int) {
+		if cur.start >= 0 && cur.digits >= min {
+			cur.end = end
+			out = append(out, cur)
 		}
+		cur = numberSpan{start: -1}
 	}
-	if !need {
-		return "", nil, nil, false
+	for i := 0; i < len(text); {
+		r, n := rune(text[i]), 1
+		if r >= utf8.RuneSelf {
+			r, n = utf8.DecodeRuneInString(text[i:])
+		}
+		if !numberRune(r, prevDigit) {
+			flush(i)
+			prevDigit = false
+			i += n
+			continue
+		}
+		if cur.start < 0 {
+			cur.start = i
+		}
+		_, d := FoldDigit(r)
+		if d {
+			cur.digits++
+		}
+		if r >= utf8.RuneSelf || r == '.' && prevDigit {
+			cur.fold = true
+		}
+		prevDigit = d
+		i += n
 	}
-	var b strings.Builder
-	b.Grow(len(text))
-	start = make([]int, 0, len(text))
-	end = make([]int, 0, len(text))
+	flush(len(text))
+	return out
+}
+
+// numberView is the text of a span plus the character on each side (so the
+// patterns' boundary checks see the real neighbours), folded when the span
+// needs it: Unicode digits as ASCII, Unicode spaces as ' ', dashes as '-', a
+// dot between two digits as ' ', zero-width characters removed. Byte i of s
+// comes from text[start[i]:end[i]].
+type numberView struct {
+	s          string
+	start, end []int
+}
+
+func newNumberView(text string, sp numberSpan) numberView {
+	lo, hi := sp.start, sp.end
+	if lo > 0 {
+		_, n := utf8.DecodeLastRuneInString(text[:lo])
+		lo -= n
+	}
+	if hi < len(text) {
+		_, n := utf8.DecodeRuneInString(text[hi:])
+		hi += n
+	}
+	var b []byte
+	var start, end []int
 	emit := func(c byte, s, e int) {
-		b.WriteByte(c)
+		b = append(b, c)
 		start = append(start, s)
 		end = append(end, e)
 	}
 	digitAt := func(i int) bool {
+		if i >= hi {
+			return false
+		}
 		r, _ := utf8.DecodeRuneInString(text[i:])
 		_, d := FoldDigit(r)
 		return d
 	}
-	changed := false
-	for i := 0; i < len(text); {
+	for i := lo; i < hi; {
 		r, n := utf8.DecodeRuneInString(text[i:])
+		inner := i >= sp.start && i < sp.end
 		var c byte
-		switch d, isD := FoldDigit(r); {
+		d, isD := FoldDigit(r)
+		switch {
+		case !inner || !sp.fold:
+			for k := 0; k < n; k++ {
+				emit(text[i+k], i, i+n)
+			}
+			i += n
+			continue
 		case isD:
 			c = byte(d)
 		case zeroWidth(r):
-			changed = true
 			i += n
 			continue
 		case r == '.' || r == '\uff0e':
-			c = byte(r)
-			if r == '\uff0e' {
-				c = '.'
-			}
-			if b.Len() > 0 && isDigit(b.String()[b.Len()-1]) && i+n < len(text) && digitAt(i+n) {
+			c = '.'
+			if len(b) > 0 && isDigit(b[len(b)-1]) && digitAt(i+n) {
 				c = ' '
 			}
 		case r != ' ' && unicode.IsSpace(r):
@@ -121,23 +186,12 @@ func foldNumbers(text string) (folded string, start, end []int, ok bool) {
 		case r != '-' && numberDash(r):
 			c = '-'
 		default:
-			// copied as is, byte by byte
-			for k := 0; k < n; k++ {
-				emit(text[i+k], i, i+n)
-			}
-			i += n
-			continue
-		}
-		if n != 1 || c != text[i] {
-			changed = true
+			c = byte(r) // ASCII
 		}
 		emit(c, i, i+n)
 		i += n
 	}
-	if !changed {
-		return "", nil, nil, false
-	}
-	return b.String(), start, end, true
+	return numberView{s: string(b), start: start, end: end}
 }
 
 var (
@@ -203,7 +257,7 @@ func bankWindows(s string, try func(st, en int) bool) {
 }
 
 // detectNumbers runs the two passes described above and returns out with
-// their findings added.
+// their findings added. Both work on the runs of number characters only.
 func detectNumbers(text string, out []Finding) []Finding {
 	taken := func(s, e int) bool {
 		for _, f := range out {
@@ -213,19 +267,15 @@ func detectNumbers(text string, out []Finding) []Finding {
 		}
 		return false
 	}
-	// add records a match at [s, e) of view (text, or its folded form with
-	// the offset maps st/en).
-	add := func(p pattern, view string, st, en []int, s, e int) bool {
-		if p.edge != nil && !p.edge(view, s, e) {
+	// add records a match at [s, e) of the view.
+	add := func(p pattern, v numberView, s, e int) bool {
+		if p.edge != nil && !p.edge(v.s, s, e) {
 			return false
 		}
-		if p.check != nil && !p.check(view[s:e]) {
+		if p.check != nil && !p.check(v.s[s:e]) {
 			return false
 		}
-		os, oe := s, e
-		if st != nil {
-			os, oe = st[s], en[e-1]
-		}
+		os, oe := v.start[s], v.end[e-1]
 		if p.ctx && orderCtx.MatchString(text[max(0, os-40):os]) {
 			return false
 		}
@@ -235,19 +285,19 @@ func detectNumbers(text string, out []Finding) []Finding {
 		out = append(out, Finding{Kind: p.kind, Start: os, End: oe})
 		return true
 	}
-	bank := func(view string, st, en []int) {
-		bankWindows(view, func(s, e int) bool {
-			return bankWhole.MatchString(view[s:e]) && add(bankPat, view, st, en, s, e)
-		})
-	}
-	bank(text, nil, nil)
-	if f, st, en, ok := foldNumbers(text); ok {
-		for _, p := range foldedPats {
-			for _, m := range p.re.FindAllStringIndex(f, -1) {
-				add(p, f, st, en, m[0], m[1])
+	// a phone number has 11 digits, ID cards and bank cards more
+	for _, sp := range numberSpans(text, 11) {
+		v := newNumberView(text, sp)
+		if sp.fold {
+			for _, p := range foldedPats {
+				for _, m := range p.re.FindAllStringIndex(v.s, -1) {
+					add(p, v, m[0], m[1])
+				}
 			}
 		}
-		bank(f, st, en)
+		bankWindows(v.s, func(s, e int) bool {
+			return bankWhole.MatchString(v.s[s:e]) && add(bankPat, v, s, e)
+		})
 	}
 	return out
 }
