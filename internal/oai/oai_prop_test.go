@@ -61,14 +61,21 @@ func checkImageSpan(t *rapid.T, forceFull bool, after []string) {
 	if sep == "" && tail != "" && isBase64Byte(tail[0]) {
 		sep = " " // directly adjacent base64 text cannot be told apart
 	}
-	if !forceFull && fullLast && (sep == "\n" || sep == "\r\n") && len(tail)%4 == 0 && strings.Trim(tail, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+/") == "" {
-		sep = " " // the known-bad shape: TestProp_DataImageSpansNeverSwallowNextLine
-	}
 	text := before + uri + sep + tail
 	spans := DataImageSpans(text, 256, true)
 	want := [2]int{len(before), len(before) + len(uri)}
-	if len(spans) != 1 || spans[0] != want {
-		t.Fatalf("wrapped=%v fullLast=%v: spans %v, want [%v] for image followed by %q%q", wrapped, fullLast, spans, want, sep, tail)
+	// After a wrap, an unpadded last line may be left outside the span (it
+	// looks the same as a base64 word on the next line), so the span may
+	// also end where the image's last line starts.
+	alt := want
+	if i := strings.LastIndexByte(uri, '\n'); i >= 0 && !strings.HasSuffix(uri, "=") {
+		if uri[i-1] == '\r' {
+			i--
+		}
+		alt[1] = len(before) + i
+	}
+	if len(spans) != 1 || (spans[0] != want && spans[0] != alt) {
+		t.Fatalf("wrapped=%v fullLast=%v: spans %v, want [%v] or [%v] for image followed by %q%q", wrapped, fullLast, spans, want, alt, sep, tail)
 	}
 	if !wrapped {
 		if spans := DataImageSpans(text, 256, false); len(spans) != 1 || spans[0] != want {
@@ -82,8 +89,8 @@ func checkImageSpan(t *rapid.T, forceFull bool, after []string) {
 // after it (a phone number, ID or card number on the same or the next line)
 // never joins the span, so redaction still sees it (0417185, 77ea398:
 // wrapped payloads split into pieces, and digits on the next line were
-// swallowed). The one shape that still fails on main is left to
-// TestProp_DataImageSpansNeverSwallowNextLine.
+// swallowed). After a wrap, an unpadded last line may stay outside the span:
+// it cannot be told apart from a base64 word on the next line.
 func TestProp_DataImageSpansCoverExactlyTheImage(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		checkImageSpan(t, false, append([]string{"", "13812345678", "11010519491231002X", "abc", "alice@example.com", "密码", "Q1381234567", "x\n13812345678", "end."}, quantumWords...))
@@ -92,9 +99,9 @@ func TestProp_DataImageSpansCoverExactlyTheImage(t *testing.T) {
 
 // TestProp_DataImageSpansNeverSwallowNextLine: the same property for an
 // image whose last line is full and unpadded, followed on the next line by
-// a word a whole number of base64 quanta long.
+// a word a whole number of base64 quanta long (found by this test: such a
+// word, a card number for example, joined the span and was never redacted).
 func TestProp_DataImageSpansNeverSwallowNextLine(t *testing.T) {
-	t.Skip("NEW BUG: DataImageSpans(allowWrap=true) joins the next line to an image whose last payload line is full and unpadded (<= maxWrapLine) when that line is a base64-alphabet word a multiple of 4 long; redaction then skips it, e.g. a Luhn-valid card number gets no finding; counterexamples: \"data:image/png;base64,\" + base64(300 zero bytes) (400 chars, one line) + \"\\nNote\" -> span [0 427), want [0 422); in redact.detect, \"银行卡号如下 \" + 1140-byte image wrapped at 76 cols + \"\\n4111111111111111\" -> 0 findings (1141 bytes, padded: 1 finding)")
 	rapid.Check(t, func(t *rapid.T) {
 		checkImageSpan(t, true, quantumWords)
 	})

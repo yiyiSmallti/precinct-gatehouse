@@ -88,6 +88,13 @@ func (l *Limiter) ensureDay(keyID, day string) error {
 	// Never hold l.mu across database access.
 	l.ledgerMu.Lock()
 	defer l.ledgerMu.Unlock()
+	return l.loadDayLocked(keyID, day)
+}
+
+// loadDayLocked loads keyID's counters for day from the database unless the
+// key is already on day. Callers hold l.ledgerMu, so no charge or other
+// reload of the key runs meanwhile.
+func (l *Limiter) loadDayLocked(keyID, day string) error {
 	l.flushUnsavedLocked(keyID)
 	var count int
 	var tokToday, tokMonth, tokTotal int64
@@ -115,7 +122,7 @@ func (l *Limiter) ensureDay(keyID, day string) error {
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	ks = l.states[keyID]
+	ks := l.states[keyID]
 	if ks == nil {
 		ks = &keyState{}
 		l.states[keyID] = ks
@@ -141,20 +148,22 @@ func (l *Limiter) Acquire(keyID string, lim keys.Limits, now time.Time) (func(co
 	}
 
 	l.mu.Lock()
-	defer l.mu.Unlock()
-
 	ks := l.states[keyID]
 	if ks.day != day {
-		// ensureDay just loaded this day; a rollover between the two locks
-		// is reloaded on the next request.
-		if len(ks.day) < 7 || ks.day[:7] != day[:7] {
-			ks.tokMonth = 0
+		// Another day's reload of the key ran between ensureDay and here.
+		// Load this day again, holding l.ledgerMu until the request is
+		// admitted so that no reload can switch the key away meanwhile;
+		// zeroing the counters instead lost the day's usage.
+		l.mu.Unlock()
+		l.ledgerMu.Lock()
+		defer l.ledgerMu.Unlock()
+		if err := l.loadDayLocked(keyID, day); err != nil {
+			return nil, &Error{Err: oai.Errorf(http.StatusInternalServerError, "limiter_error", "%v", err)}
 		}
-		ks.day = day
-		ks.todayCount = 0
-		ks.todayReserved = 0
-		ks.tokToday = 0
+		l.mu.Lock()
+		ks = l.states[keyID]
 	}
+	defer l.mu.Unlock()
 
 	if lim.Concurrency > 0 && ks.inflight >= lim.Concurrency {
 		return nil, &Error{

@@ -14,9 +14,9 @@
   - SQLite 交错：包装 SQLite 驱动，在指定语句前后暂停或插入写入，按确定顺序驱动竞争（L02、R19）。
   - DNS：本地 UDP DNS 桩，只对测试生成的 `.invalid` 主机名回答 127.0.0.1（M04）。
   - keepalive 和 failover：httptest 上游按受控延迟应答或失败，`Pipeline.SSEKeepaliveInitDelay`、`SSEKeepaliveInterval` 调到毫秒级（P07）。
-- **回退验证**：把修复的代码块改回修复前的写法（或等价的仿写），确认属性测试失败并记录反例；再恢复代码，确认测试通过。最终提交里只有测试文件改动，外加 `go.mod`/`go.sum` 中的 rapid 一行。
+- **回退验证**：把修复的代码块改回修复前的写法（或等价的仿写），确认属性测试失败并记录反例；再恢复代码，确认测试通过。测试提交里只有测试文件改动，外加 `go.mod`/`go.sum` 中的 rapid 一行；四个新 bug 的修复是单独的提交。
   - “是（仿写）”表示原始修复是 squash 合并或改动较大，验证时按修复前的语义写了等价代码，没有逐字回退。
-- **NEW BUG**：在未修改的 main 上就失败的属性。测试保留在文件中，用 `t.Skip("NEW BUG: …")` 跳过，跳过信息里写明反例。只报告，没有修复。
+- **NEW BUG**：在未修改的 main 上就失败的属性。测试保留在文件中，先用 `t.Skip("NEW BUG: …")` 跳过并写明反例；四条随后都已修复（见文末），测试去掉了 Skip。
 - **squash 合并说明**：#1、#2、#3、#5、#40、#41 是 squash 合并的，分支上的单个提交（例如 `0924490`、`98ca1f0`）不是 main 的祖先，但它们的代码都在 main 上，所以都计入“在 main 上”。核对方法：在 main 的代码里逐条找到修复内容，并在 main 上做回退验证。
 - **分支独有的修复**：没有。`origin/audit/doc-pruning`、`origin/claude/project-thread-pot25s`、`origin/feat/keys-compat-admin`、`origin/fix/redact-placeholder-hint` 上的提交分别已作为 #40、#1–#3、#5、#41 squash 进 main。
 
@@ -222,7 +222,7 @@ rapid 失败时会在 `testdata/rapid/` 下写入 failfile，这些文件不应�
   - 4 行“部分是”：P07、D07、U05h、U05k。
   - 1 行“否”：R11（新增功能，属性是功能不变量，没有对应的回退）。
   - 4 行没有属性测试：D08、N02（不可做属性），D10（需要较大的 tiered hub 搭建），M06c（需要 DOM）。
-- 属性测试函数共 102 个（Go 和 JS），其中 4 个是跳过的 NEW BUG。
+- 属性测试函数共 102 个（Go 和 JS），其中 4 个是 NEW BUG 的属性，修复后已去掉 Skip。
 
 ### 回退后仍通过（被掩盖）的修复
 
@@ -238,19 +238,21 @@ rapid 失败时会在 `testdata/rapid/` 下写入 failfile，这些文件不应�
 | P07 e4aaaf2 | pipeline 级的仿写 | 真正的开关在 tiered provider 的 `sse_keepalive_sec`，仿写不等价，不计为回退验证 |
 | A02 fa5b199 | 只去掉 Inf 判断 | Inf 已被 <0 和 >1 两个分支钳住（NaN 判断回退后失败） |
 
-## 新发现的 bug（NEW BUG，已跳过并报告，未修复）
+## 新发现的 bug（NEW BUG，已修）
 
 1. **Anthropic 流中工具名晚于参数到达**
    - 位置：`internal/compat/anthropic.go` `AnthropicTranslator.OnChunk`
    - 问题：在工具调用的第一个片段就发送 `content_block_start`。如果 id 和 name 在后续 chunk 才到达，tool_use block 的 id 和 name 都是空的。64101b5 只修了 Responses 翻译器。
    - 反例：chunk1 `{index:0, function:{arguments:"{\"k\":0,\"v\":\"\"}"}}`，chunk2 `{index:0, id:"call_0", function:{name:"tool_a"}}`，结果为 id `""`、name `""`。
    - 测试：`TestProp_AnthropicStreamLateToolNames`
+   - 修复：工具调用等 id 和 name 都到齐后才发 `content_block_start`，此前到达的参数先存着随后补发；流结束时还没开始的调用照样发出。
 
 2. **tiered `shrinkSystemMessages` 受存储的键序影响**
    - 位置：`internal/tiered/starter_cache.go` `shrinkSystemMessages`
    - 问题：存储的系统消息仍是客户端的 `{"role","content"}` 键序时，即使内容已经是传入内容的前缀，也会返回 shrunk=true。这会导致重新预热，pinned starter 失配。
    - 反例：存储内容为 `"You are"×293`（2049 字节），传入内容相同但以 `{"content","role"}` 键序编码，结果 ok=true、shrunk=true。
    - 测试：`TestProp_ShrinkSystemMessagesIgnoresStoredKeyOrder`
+   - 修复：最后的比较改用 `systemMsgsNormalizedEqual`，按内容而不是按字节比较。
 
 3. **`DataImageSpans` 吞掉下一行**
    - 位置：`internal/oai/dataimage.go` `scanBase64`（`allowWrap=true`，脱敏使用）
@@ -259,12 +261,14 @@ rapid 失败时会在 `testdata/rapid/` 下写入 failfile，这些文件不应�
      - `"data:image/png;base64," + base64(300 个零字节) + "\nNote"`：span 为 [0,427)，应为 [0,422)。
      - 在 `redact.detect` 中，`"银行卡号如下 " + 1140 字节、按 76 列折行的图片 + "\n4111111111111111"`：0 个发现项。1141 字节（有填充）时为 1 个。
    - 测试：`TestProp_DataImageSpansNeverSwallowNextLine`
+   - 修复：折行后最后一行无填充时，span 不再并入这一行（大小仍按完整载荷计），所以下一行的卡号照样被检出（`TestInlineImageThenCardOnNextLine`）。
 
 4. **limit 日期切换竞争时当日计数被清零**
    - 位置：`internal/limit/limit.go` `Acquire`（约第 148–156 行）
    - 问题：ensureDay 与加锁之间，另一个日期的重新加载切换了 `ks.day`，Acquire 随后把 `tokToday`（跨月时还有 `tokMonth`）清零，但没有重新加载。之后同一天的请求也不会重新加载，与代码注释不符。结果是日额度（以及跨月时的月额度）少计。
    - 反例（依赖竞争）：12-02 的 5 个 worker × 7 次 × 50 token，同时并发查询 11-29、11-30、12-01 的 Snapshot，结果 today=950、total=1750，期望都是 1750。
    - 测试：`TestProp_ConcurrentChargesKeepTodayCounter`
+   - 修复：发现日期被切走时，Acquire 在 ledger 锁下按当天重新加载（`loadDayLocked`），不再把计数清零。
 
 另有两项观察，没有写成失败的属性：
 

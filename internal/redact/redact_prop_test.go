@@ -2,6 +2,7 @@ package redact
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -574,9 +575,17 @@ func TestProp_InlineImageSkippedButSurroundingPIIDetected(t *testing.T) {
 		if payloadLen < inlineImageMin {
 			return
 		}
+		// After a wrap, an unpadded last line is scanned like the text after
+		// the image (it cannot be told apart from a base64 word on the next
+		// line), so only the payload before it is guaranteed to be skipped.
+		skipped := uri
+		if i := strings.LastIndexByte(uri, '\n'); i >= 0 && !strings.HasSuffix(uri, "=") {
+			skipped = strings.TrimSuffix(uri[:i], "\r")
+		}
+		skipEnd := imgStart + len(skipped)
 		for _, f := range fs {
-			if f.Start < imgEnd && f.End > imgStart {
-				t.Fatalf("finding %v inside the image payload [%d,%d)", f, imgStart, imgEnd)
+			if f.Start < skipEnd && f.End > imgStart {
+				t.Fatalf("finding %v inside the image payload [%d,%d)", f, imgStart, skipEnd)
 			}
 		}
 		req := oai.Object{"messages": []any{map[string]any{"role": "user", "content": text}}}
@@ -584,11 +593,15 @@ func TestProp_InlineImageSkippedButSurroundingPIIDetected(t *testing.T) {
 			t.Fatal(err)
 		}
 		out := req["messages"].([]any)[0].(map[string]any)["content"].(string)
-		if !strings.Contains(out, uri) {
+		if !strings.Contains(out, skipped) {
 			t.Fatalf("image payload rewritten by redaction")
 		}
-		if rest := strings.Replace(out, uri, "", 1); strings.Contains(rest, propPhone) || strings.Contains(rest, propEmail) {
+		rest := strings.Replace(out, skipped, "", 1)
+		if len(skipped) == len(uri) && (strings.Contains(rest, propPhone) || strings.Contains(rest, propEmail)) {
 			t.Fatalf("PII around the image left unmasked: %q", strings.Replace(out, uri, "<img>", 1))
+		}
+		if len(skipped) < len(uri) && (strings.Count(rest, propPhone) > strings.Count(uri[len(skipped):], propPhone) || strings.Contains(rest, propEmail)) {
+			t.Fatalf("PII around the image left unmasked: %q", strings.Replace(out, skipped, "<img>", 1))
 		}
 	})
 }
@@ -795,4 +808,31 @@ func TestProp_SourcesNeverApplyToBuiltinFindings(t *testing.T) {
 			t.Fatalf("built-in blocking finding downgraded by sources %v: err %v", src, err)
 		}
 	})
+}
+
+// TestInlineImageThenCardOnNextLine: a card number on the line after a
+// wrapped image whose last line is unpadded is still found (found by
+// TestProp_DataImageSpansNeverSwallowNextLine: it joined the image's span).
+func TestInlineImageThenCardOnNextLine(t *testing.T) {
+	e := mustEngine(t, config.Redaction{})
+	payload := base64.StdEncoding.EncodeToString(make([]byte, 1140))
+	var b strings.Builder
+	for i := 0; i < len(payload); i += 76 {
+		if i > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString(payload[i:min(i+76, len(payload))])
+	}
+	text := "银行卡号如下 data:image/png;base64," + b.String() + "\n4111111111111111"
+	fs, _, err := e.detect(context.Background(), text, &detectRun{degraded: map[string]string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := strings.LastIndex(text, "4111111111111111")
+	for _, f := range fs {
+		if f.Start == at && f.End == at+16 {
+			return
+		}
+	}
+	t.Fatalf("card number after the image not found: %v", fs)
 }
