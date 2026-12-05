@@ -50,6 +50,7 @@ func detectReference(d *Detector, text string) []Finding {
 			all(pattern{kind: Domain, re: d.domains})
 		}
 	}
+	out = detectNumbers(text, out)
 	sortFindings(out)
 	return out
 }
