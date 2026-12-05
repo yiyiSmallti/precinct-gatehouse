@@ -761,23 +761,31 @@ func (r *Router) gcCaches() {
 		}
 	}
 	if len(r.prefixes) > maxPrefixEntries {
-		type kv struct {
-			k string
-			t time.Time
-		}
-		all := make([]kv, 0, len(r.prefixes))
-		for k, v := range r.prefixes {
-			all = append(all, kv{k, v.UpdatedAt})
-		}
-		sort.Slice(all, func(i, j int) bool { return all[i].t.Before(all[j].t) })
-		for i := 0; i < len(all)/2; i++ {
-			delete(r.prefixes, all[i].k)
-		}
+		evictOldestHalf(r.prefixes, func(e *PrefixEntry) time.Time { return e.UpdatedAt })
 	}
 	for k, v := range r.sessions {
 		if now.Sub(v.UpdatedAt) > sessionTTL {
 			delete(r.sessions, k)
 		}
+	}
+	if len(r.sessions) > maxSessionEntries {
+		evictOldestHalf(r.sessions, func(e *SessionEntry) time.Time { return e.UpdatedAt })
+	}
+}
+
+// evictOldestHalf deletes the least recently updated half of m.
+func evictOldestHalf[V any](m map[string]V, updatedAt func(V) time.Time) {
+	type kv struct {
+		k string
+		t time.Time
+	}
+	all := make([]kv, 0, len(m))
+	for k, v := range m {
+		all = append(all, kv{k, updatedAt(v)})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].t.Before(all[j].t) })
+	for i := 0; i < len(all)/2; i++ {
+		delete(m, all[i].k)
 	}
 }
 

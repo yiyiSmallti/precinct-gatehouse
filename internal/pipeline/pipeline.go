@@ -414,7 +414,7 @@ func (p *Pipeline) handleOrg(ctx context.Context, st *reqState, r *http.Request,
 		return err
 	}
 	st.org = pc
-	st.claims = token.Claims{ID: "org:" + pc.Tenant + "/" + pc.User, Name: pc.User}
+	st.claims = token.Claims{ID: OrgPrincipalID(pc.Tenant, pc.User), Name: pc.User}
 	st.rec.TokenID, st.rec.TokenName = st.claims.ID, pc.User
 	st.rec.Tenant, st.rec.User, st.rec.Department = pc.Tenant, pc.User, pc.Department
 	st.rec.OnBehalfOf, st.rec.InstanceID, st.rec.WorkspaceID, st.rec.PolicyVersion = pc.OnBehalfOf, pc.InstanceID, pc.WorkspaceID, pc.PolicyVersion
@@ -444,9 +444,32 @@ func (p *Pipeline) handleOrg(ctx context.Context, st *reqState, r *http.Request,
 	st.rec.DataClass = dataClass
 	st.admitted = true
 	mac := hmac.New(sha256.New, p.UserKey)
-	mac.Write([]byte(pc.Tenant + "\x00" + pc.User))
+	if strings.ContainsRune(pc.Tenant, 0) || strings.ContainsRune(pc.User, 0) {
+		// tenant+NUL+user is ambiguous here; the principal id is not
+		mac.Write([]byte(st.claims.ID))
+	} else {
+		mac.Write([]byte(pc.Tenant + "\x00" + pc.User))
+	}
 	return p.serve(ctx, st, r, req, dataClass, mac.Sum(nil), allowed)
 }
+
+// OrgPrincipalID names an org-mode principal: the vault bucket prefix and the
+// meter and audit token_id. Distinct (tenant, user) pairs always get distinct
+// ids. A pair without '/' or NUL keeps the historical form
+// org:<tenant>/<user>, so its stored usage and persisted vault buckets stay
+// its own. Any other pair (where the historical form was ambiguous:
+// tenant "acme/eng" + user "bob" and tenant "acme" + user "eng/bob" were both
+// org:acme/eng/bob) is written org:<tenant>|<user> with '%', '/', '|' and NUL
+// percent-escaped: a form without '/', which no historical id has, so such a
+// pair never inherits data stored under an ambiguous id.
+func OrgPrincipalID(tenant, user string) string {
+	if !strings.ContainsAny(tenant, "/\x00") && !strings.ContainsAny(user, "/\x00") {
+		return "org:" + tenant + "/" + user
+	}
+	return "org:" + orgIDEscaper.Replace(tenant) + "|" + orgIDEscaper.Replace(user)
+}
+
+var orgIDEscaper = strings.NewReplacer("%", "%25", "/", "%2F", "|", "%7C", "\x00", "%00")
 
 // orgAllowed lists the provider/model refs a policy context may reach: the
 // members of its allowed groups plus its direct model allowlist.
