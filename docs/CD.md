@@ -16,7 +16,7 @@
   ├─ 1. 质量门禁：gofmt / go vet / 全量 go test -count=1 ./...
   ├─ 2. 编译静态 linux/amd64 二进制（注入 -X main.version=<ver>）
   ├─ 3. 生成 SHA256SUMS + RELEASE_META + .tar.gz
-  ├─ 4. 发布 GitHub Release（Tag 触发或勾选 create_github_release）
+  ├─ 4. 发布 GitHub Release（仅 Tag 触发：先传草稿，核对哈希后发布）
   └─ 5. 打包纯制品镜像（deploy/Dockerfile.artifact）推送到国内 ACR / CCR 私有仓库
           │
           ▼（目标服务器直连国内镜像，无需修改 /etc/resolv.conf，不依赖 dockerd DNS）
@@ -99,10 +99,11 @@ vi mirror.env
 
 ### 方式一：打版本 Tag 正式发布（推荐）
 
-在 `main` 分支拉取最新代码后打 Tag 并推送：
+Tag 必须打在 `main` 上已合并的提交，不在 `main` 上或该版本已发布时 workflow 直接失败：
 
 ```bash
-git tag v0.1.0
+git fetch origin
+git tag v0.1.0 origin/main
 git push origin v0.1.0
 ```
 
@@ -110,19 +111,18 @@ GitHub Actions 会自动执行：
 
 1. 运行 `gofmt`、`go vet` 和全量 `go test`；
 2. 构建注入 `version=v0.1.0` 的 `linux/amd64` 二进制；
-3. 创建 GitHub Release `v0.1.0`；
+3. 把产物传进草稿 Release `v0.1.0`，逐个核对 SHA-256 后发布；
 4. 推送国内镜像 `:v0.1.0`（若版本号不含 `-`，还会同步更新 `:latest`）。
 
 > **提示**：预发布版本（如 `v0.1.0-rc1`）会标记为 GitHub Pre-release，且**不会**覆盖 `:latest`。
 
-### 方式二：GitHub 网页手动触发构建
+### 方式二：GitHub 网页手动触发构建（测试用，不发 Release）
 
-打开 GitHub 仓库的 **Actions -> release -> Run workflow**：
+打开 GitHub 仓库的 **Actions -> release -> Run workflow**，只构建产物并按需推送镜像，不创建 GitHub Release：
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `version` | 空 | 可选填写版本号（留空则生成 `manual-<short_sha>`） |
-| `create_github_release` | `false` | 是否同时发布 GitHub Release |
 | `push_mirror` | `true` | 是否推送到国内镜像仓库 |
 | `update_latest` | `false` | 是否同步更新国内镜像 `:latest` |
 
