@@ -60,8 +60,8 @@ go test -tags invariants_cex -race -run InvariantCEX -count=1 -v ./internal/tier
 | INV-U-07 | swap 阶段失败时旧版本仍为活动版本、pending 被清 | store.go:248 | 故障注入 | 仅测试未证伪 | `TestInvariant_InstallSwapFailureLeavesOldVersionActive` | 附注：留下一个完整但未激活的 release 目录（孤儿） |
 | INV-U-08 | 两个并发 Install 被 flock 串行化，终态一致 | store.go:248 | 30 次 `-race` | 仅测试未证伪 | `TestInvariant_ConcurrentInstallsSerialized` | — |
 | INV-U-09 | Manager 同时至多一个 apply/rollback | manager.go:685 | 64 goroutine | 仅测试未证伪 | `TestInvariant_ManagerBeginOpMutualExclusion` | — |
-| INV-U-10 | 预发布数字标识符按 SemVer 数值比较（含超出 uint64 的数字） | version.go:91 | 构造 | **反例**（低） | `TestInvariantCEX_PrereleaseNumericOverflowOrder` | CEX-U1：`rc.100000000000000000000` < `rc.99999999999999999999` |
-| INV-U-11 | require_signature=true 时，被接受的更新的**版本号**也受签名保护（不能把旧的合法签名包冒充新版本，即无签名降级/重放） | github.go:331–337；verify.go:253 | 构造（httptest） | **反例**（中/高） | `TestInvariantCEX_SignedArtifactVersionNotAuthenticated` | CEX-U2：旧签名包 + 伪造 RELEASE_META v9.9.9 → Signed=true，被判定为可升级 |
+| INV-U-10 | 预发布数字标识符按 SemVer 数值比较（含超出 uint64 的数字） | version.go:91 | 构造 | 已修复（反例测试转正） | `updater_invariant_fixed_test.go`：`TestInvariantCEX_PrereleaseNumericOverflowOrder` | CEX-U1：`rc.100000000000000000000` < `rc.99999999999999999999` |
+| INV-U-11 | require_signature=true 时，被接受的更新的**版本号**也受签名保护（不能把旧的合法签名包冒充新版本，即无签名降级/重放） | github.go:331–337；verify.go:253 | 构造（httptest） | 已修复（反例测试转正） | `updater_invariant_fixed_test.go`：`TestInvariantCEX_SignedArtifactVersionNotAuthenticated`；补充 `github_test.go`：`TestGitHubSourceVersionCoveredBySignature` | CEX-U2：旧签名包 + 伪造 RELEASE_META v9.9.9 → Signed=true，被判定为可升级 |
 | INV-U-12' | OCI 源不会“升级”到更低版本 | manager.go:389 | 测试 | 设计如此 | `TestInvariant_OCIFollowsDigestNotVersionByDesign` | OCI 按 tag 的 digest 跟随，digest 变就更新 |
 
 ## internal/admin
