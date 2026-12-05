@@ -179,9 +179,9 @@ func TestProp_ConcurrentChargesSurviveReloads(t *testing.T) {
 }
 
 // TestProp_ConcurrentChargesKeepTodayCounter: the same race must not lose
-// the day's counter either.
+// the day's counter either (found by this test: Acquire zeroed the day's
+// counters when another day's reload switched the key between its locks).
 func TestProp_ConcurrentChargesKeepTodayCounter(t *testing.T) {
-	t.Skip("NEW BUG: Acquire zeroes ks.tokToday (and ks.tokMonth across a month) without reloading when another day's reload switched ks.day between ensureDay and l.mu.Lock; the next request of that day does not reload either (ensureDay sees ks.day == day), contrary to the comment in limit.go, so the daily (and, across a month boundary, monthly) token quota under-counts until the next reload; counterexample (racy): 5 workers x 7 charges x 50 tokens on 2026-12-02 while Snapshots of 11-29/11-30/12-01 run -> today=950 total=1750, want 1750")
 	db, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
