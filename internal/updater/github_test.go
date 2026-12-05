@@ -27,9 +27,11 @@ func TestGitHubSourceCheckAndDownload(t *testing.T) {
 	binBytes := []byte("gatehouse-gh-v0.3.0")
 	binSum := sha256.Sum256(binBytes)
 	binHex := hex.EncodeToString(binSum[:])
-	sumsBytes := []byte(binHex + "  " + binName + "\n")
-	sigBytes := []byte(SignBytes(priv, sumsBytes) + "\n")
 	metaBytes, _ := json.Marshal(ReleaseMeta{Version: "v0.3.0", BinarySHA256: binHex, Signed: true})
+	metaSum := sha256.Sum256(metaBytes)
+	// Current signing format: SHA256SUMS lists RELEASE_META too, so the signature covers the version.
+	sumsBytes := []byte(binHex + "  " + binName + "\n" + hex.EncodeToString(metaSum[:]) + "  RELEASE_META\n")
+	sigBytes := []byte(SignBytes(priv, sumsBytes) + "\n")
 
 	// Deliberately omit SIGNATURE inside tarball to test standalone asset fallback!
 	tarBytes := buildTestTar(t, true, map[string][]byte{
@@ -287,5 +289,82 @@ func TestGitHubSourceRejectsMismatchedAssetDigest(t *testing.T) {
 	}
 	if art.Version != "v0.4.0" || art.Remote.Digest != tarDigest {
 		t.Fatalf("unexpected artifact with matching asset digest: %+v", art)
+	}
+}
+
+// signedReleaseServer serves a single GitHub release whose tarball contains the given files.
+func signedReleaseServer(t *testing.T, tag string, files map[string][]byte) *httptest.Server {
+	t.Helper()
+	tarBytes := buildTestTar(t, true, files)
+	assetName := fmt.Sprintf("gatehouse_%s_%s_%s.tar.gz", tag, runtime.GOOS, runtime.GOARCH)
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/r/releases/latest":
+			_ = json.NewEncoder(w).Encode(ghRelease{TagName: tag, Assets: []ghAsset{{ID: 1, Name: assetName, URL: srv.URL + "/assets/1", BrowserDownloadURL: srv.URL + "/dl"}}})
+		case "/assets/1", "/dl":
+			_, _ = w.Write(tarBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestGitHubSourceVersionCoveredBySignature(t *testing.T) {
+	pubStr, privStr, _ := GenerateKeypair()
+	pub, _ := ParsePublicKey(pubStr)
+	priv, _ := ParsePrivateKey(privStr)
+	binName := binaryFilename()
+	bin := []byte("gatehouse-v1.4.0")
+	binSum := sha256.Sum256(bin)
+	binHex := hex.EncodeToString(binSum[:])
+	meta, _ := json.Marshal(ReleaseMeta{Version: "v1.4.0", BinarySHA256: binHex, Signed: true})
+	metaSum := sha256.Sum256(meta)
+	newSums := []byte(binHex + "  " + binName + "\n" + hex.EncodeToString(metaSum[:]) + "  RELEASE_META\n")
+	legacySums := []byte(binHex + "  " + binName + "\n")
+	files := func(sums, metaBytes []byte) map[string][]byte {
+		return map[string][]byte{binName: bin, "SHA256SUMS": sums, "RELEASE_META": metaBytes, "SIGNATURE": []byte(SignBytes(priv, sums) + "\n")}
+	}
+	download := func(tag string, f map[string][]byte, require bool) (*DownloadedArtifact, error) {
+		srv := signedReleaseServer(t, tag, f)
+		src := &GitHubSource{Repo: "o/r", APIURL: srv.URL, HTTPClient: NewHTTPClient(0, nil), PubKey: pub, RequireSig: require}
+		return src.Download(context.Background(), t.TempDir())
+	}
+
+	art, err := download("v1.4.0", files(newSums, meta), true)
+	if err != nil {
+		t.Fatalf("new-format signed release rejected: %v", err)
+	}
+	if !art.Verified.Signed || !art.Verified.VersionSigned || art.Version != "v1.4.0" {
+		t.Fatalf("unexpected artifact: %+v", art.Verified)
+	}
+
+	// Tampered RELEASE_META (version bumped) no longer matches the signed SHA256SUMS.
+	forged, _ := json.Marshal(ReleaseMeta{Version: "v9.9.9", BinarySHA256: binHex, Signed: true})
+	if _, err := download("v9.9.9", files(newSums, forged), true); err == nil || !strings.Contains(err.Error(), "RELEASE_META SHA256 mismatch") {
+		t.Fatalf("forged RELEASE_META accepted: %v", err)
+	}
+	if _, err := download("v9.9.9", files(newSums, forged), false); err == nil {
+		t.Fatal("forged RELEASE_META accepted without require_signature")
+	}
+
+	// Genuine signed v1.4.0 package republished under a different tag.
+	if _, err := download("v9.9.9", files(newSums, meta), true); err == nil || !strings.Contains(err.Error(), "does not match signed RELEASE_META") {
+		t.Fatalf("tag/version mismatch accepted: %v", err)
+	}
+
+	// Legacy format (signature covers only the binary): rejected when signatures are required,
+	// still accepted (Signed, but version unauthenticated) when they are optional.
+	if _, err := download("v1.4.0", files(legacySums, meta), true); err == nil || !strings.Contains(err.Error(), "does not cover the release version") {
+		t.Fatalf("legacy-signed release accepted under require_signature: %v", err)
+	}
+	art, err = download("v1.4.0", files(legacySums, meta), false)
+	if err != nil {
+		t.Fatalf("legacy-signed release rejected without require_signature: %v", err)
+	}
+	if !art.Verified.Signed || art.Verified.VersionSigned {
+		t.Fatalf("legacy artifact flags: %+v", art.Verified)
 	}
 }

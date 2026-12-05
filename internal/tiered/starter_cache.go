@@ -166,6 +166,10 @@ type StarterCache struct {
 	warmCancel  context.CancelFunc
 	warmRunMu   sync.Mutex
 	warmTrigger chan struct{}
+	// warmRerun records that a non-forced WarmDue found warmRunMu busy (e.g. the
+	// loop consumed a trigger while an admin force-warm ran). The holder re-arms
+	// the trigger when it releases warmRunMu so the wake-up is not lost.
+	warmRerun atomic.Bool
 
 	warming        atomic.Bool
 	toolsReordered atomic.Int64
@@ -1054,6 +1058,52 @@ func (sc *StarterCache) findCompatMatchLocked(tmpl *StarterTemplate, origin stri
 	return nil, nil, false, false
 }
 
+// sharesStoredPrefixLocked reports whether tmpl can be counted as a hit on e:
+// identical system messages, e's messages are a prefix of tmpl's, or e can be
+// LCP-shrunk to a common prefix (not pinned, still >= MinTokens). These are the
+// same conditions findCompatMatchLocked uses. A request that merely shares the
+// family head (first bytes) but diverges before any usable common prefix is not
+// a hit on e and is tracked as its own entry.
+func (sc *StarterCache) sharesStoredPrefixLocked(e *StarterEntry, tmpl *StarterTemplate) bool {
+	if systemMsgsNormalizedEqual(e.SystemMsgs, tmpl.SystemMsgs) {
+		return true
+	}
+	shrunk, didShrink, ok := shrinkSystemMessages(e.SystemMsgs, tmpl.SystemMsgs)
+	if !ok {
+		return false
+	}
+	if !didShrink {
+		return true
+	}
+	return !e.Pinned && estimateStarterTokens(shrunk, e.Tools) >= sc.cfg.MinTokens
+}
+
+// starterAltKeyLocked returns a free entries key for a template whose family hash
+// is already taken by an entry it must not overwrite (other origin, other
+// compatibility group, or content that does not share the stored prefix).
+// The first candidate keeps the historical "<family>-<compat[:8]>" form.
+func (sc *StarterCache) starterAltKeyLocked(family, compat string, sysMsgs []json.RawMessage) string {
+	h := sha256.New()
+	h.Write([]byte(compat))
+	for _, m := range sysMsgs {
+		h.Write([]byte{0})
+		h.Write(bytes.TrimSpace(m))
+	}
+	variant := hex.EncodeToString(h.Sum(nil))
+	cands := []string{compat[:min(8, len(compat))], variant[:8], variant[:16], variant}
+	for _, c := range cands {
+		if _, taken := sc.entries[family+"-"+c]; !taken {
+			return family + "-" + c
+		}
+	}
+	for i := 2; ; i++ {
+		k := fmt.Sprintf("%s-%s-%d", family, variant[:8], i)
+		if _, taken := sc.entries[k]; !taken {
+			return k
+		}
+	}
+}
+
 func (sc *StarterCache) Observe(tmpl *StarterTemplate) {
 	if tmpl == nil {
 		return
@@ -1071,7 +1121,7 @@ func (sc *StarterCache) Observe(tmpl *StarterTemplate) {
 
 	sc.mu.Lock()
 	tmplCompat := starterCompatKey(origin, tmpl.Model, tmpl.ExtraOpts, tmpl.Tools, cfg.CanonicalizeTools)
-	if existing, ok := sc.entries[tmpl.FamilyHash]; ok && sc.entryCompatKey(existing) == tmplCompat {
+	if existing, ok := sc.entries[tmpl.FamilyHash]; ok && sc.entryCompatKey(existing) == tmplCompat && sc.sharesStoredPrefixLocked(existing, tmpl) {
 		if normalizeOriginTarget(existing.OriginTarget) != origin {
 			entry := &StarterEntry{
 				Hash:         tmpl.FamilyHash,
@@ -1181,8 +1231,12 @@ func (sc *StarterCache) Observe(tmpl *StarterTemplate) {
 	}
 
 	storeHash := tmpl.FamilyHash
-	if prev, exists := sc.entries[storeHash]; exists && normalizeOriginTarget(prev.OriginTarget) == origin && sc.entryCompatKey(prev) != tmplCompat {
-		storeHash = tmpl.FamilyHash + "-" + tmplCompat[:min(8, len(tmplCompat))]
+	if _, exists := sc.entries[storeHash]; exists {
+		// Reaching here means the entry at the family hash did not match this
+		// template (other origin, compatibility group or non-shared prefix):
+		// track the template separately instead of overwriting that entry and
+		// its pin, label and hits.
+		storeHash = sc.starterAltKeyLocked(tmpl.FamilyHash, tmplCompat, tmpl.SystemMsgs)
 	}
 	entry := &StarterEntry{
 		Hash:         storeHash,
@@ -1204,7 +1258,7 @@ func (sc *StarterCache) Observe(tmpl *StarterTemplate) {
 		shouldTriggerWarm = true
 	}
 	sc.entries[storeHash] = entry
-	sc.trimLocked()
+	sc.trimLockedProtect(storeHash)
 	sc.dirty = true
 	sc.mu.Unlock()
 	if shouldTriggerWarm {
@@ -1235,6 +1289,14 @@ func (sc *StarterCache) enforceTarget(routerTarget string) {
 }
 
 func (sc *StarterCache) trimLocked() {
+	sc.trimLockedProtect("")
+}
+
+// trimLockedProtect enforces TTL and MaxEntries. The entry keyed protect (one
+// just admitted by Observe) is not chosen for capacity eviction while another
+// unpinned entry can go instead; otherwise a full cache of hits>=2 entries
+// would evict every new family at hits=1 and it could never qualify.
+func (sc *StarterCache) trimLockedProtect(protect string) {
 	ttl := time.Duration(sc.cfg.EntryTTLHours) * time.Hour
 	now := time.Now()
 	for k, e := range sc.entries {
@@ -1259,6 +1321,25 @@ func (sc *StarterCache) trimLocked() {
 		}
 		return all[i].LastSeen.After(all[j].LastSeen)
 	})
+	if protect != "" {
+		// Swap the protected entry with the lowest-ranked unpinned entry that
+		// would otherwise be kept, so that one is evicted in its place.
+		pi := -1
+		for i := sc.cfg.MaxEntries; i < len(all); i++ {
+			if all[i].Hash == protect {
+				pi = i
+				break
+			}
+		}
+		if pi >= 0 {
+			for j := sc.cfg.MaxEntries - 1; j >= 0; j-- {
+				if !all[j].Pinned {
+					all[j], all[pi] = all[pi], all[j]
+					break
+				}
+			}
+		}
+	}
 	for _, e := range all[sc.cfg.MaxEntries:] {
 		if !e.Pinned {
 			delete(sc.entries, e.Hash)
@@ -1520,12 +1601,25 @@ func (sc *StarterCache) WarmDue(force bool, onlyHash string) []WarmResult {
 	if force {
 		sc.warmRunMu.Lock()
 	} else if !sc.warmRunMu.TryLock() {
-		return nil
+		// Ask the current holder to re-trigger, then retry once: if the holder
+		// released in between it may have missed the request, so we run instead.
+		sc.warmRerun.Store(true)
+		if !sc.warmRunMu.TryLock() {
+			return nil
+		}
+	}
+	// Requests made before this point are served by this run's snapshot below,
+	// unless the run is limited to one hash.
+	if onlyHash == "" {
+		sc.warmRerun.Store(false)
 	}
 	sc.warming.Store(true)
 	defer func() {
 		sc.warming.Store(false)
 		sc.warmRunMu.Unlock()
+		if sc.warmRerun.Swap(false) {
+			sc.triggerWarm()
+		}
 	}()
 
 	now := time.Now()
@@ -1541,8 +1635,9 @@ func (sc *StarterCache) WarmDue(force bool, onlyHash string) []WarmResult {
 
 	sc.mu.RLock()
 	var due []*StarterEntry
+	_, exactOnly := sc.entries[onlyHash] // an exact hash targets only that entry, as in Pin/Delete
 	for _, e := range sc.entries {
-		if onlyHash != "" && e.Hash != onlyHash && !strings.HasPrefix(e.Hash, onlyHash) {
+		if onlyHash != "" && e.Hash != onlyHash && (exactOnly || !strings.HasPrefix(e.Hash, onlyHash)) {
 			continue
 		}
 		if !force && !e.Pinned && e.Hits < int64(cfg.MinHits) {
@@ -1618,6 +1713,9 @@ func (sc *StarterCache) warmOne(entry *StarterEntry, backend *BackendState) Warm
 		sc.totalWarmFails.Add(1)
 		return WarmResult{Hash: entry.Hash, Error: err.Error()}
 	}
+	// Unfiltered payload of the snapshot being warmed; compared on completion to
+	// detect that the entry's content changed while the warm-up was in flight.
+	warmedPayload := payload
 
 	ctx, cancel := context.WithTimeout(context.Background(), starterWarmTimeout)
 	defer cancel()
@@ -1699,23 +1797,37 @@ func (sc *StarterCache) warmOne(entry *StarterEntry, backend *BackendState) Warm
 	}
 	sc.lastWarmAt.Store(now)
 
+	stale := false
 	sc.mu.Lock()
 	if cur, ok := sc.entries[entry.Hash]; ok {
-		cur.LastWarmed = now
+		// Only mark the entry warmed if what was warmed is still its content. A
+		// concurrent Observe (LCP shrink / merge) may have rewritten it meanwhile;
+		// then keep NeedsWarm (and the zeroed LastWarmed) so the new prefix is
+		// warmed by the next run, and keep EstTokens of the new content.
+		if curPayload, cerr := sc.buildWarmupPayload(cur); cerr != nil || !bytes.Equal(curPayload, warmedPayload) {
+			stale = true
+		}
+		if !stale {
+			cur.LastWarmed = now
+			cur.NeedsWarm = false
+			cur.PendingWarmTarget = ""
+			if promptToks > 16 {
+				cur.EstTokens = promptToks - 10
+			}
+		}
 		cur.LastWarmAttempt = now
-		cur.NeedsWarm = false
-		cur.PendingWarmTarget = ""
 		cur.LastWarmTarget = bCfg.ID
 		cur.LastWarmPrompt = promptToks
 		cur.LastWarmCached = cachedToks
 		cur.LastWarmMs = durMs
 		cur.LastWarmErr = ""
-		if promptToks > 16 {
-			cur.EstTokens = promptToks - 10
-		}
 		sc.dirty = true
 	}
 	sc.mu.Unlock()
+	if stale {
+		sc.router.log.Info("starter content changed during warm-up; keeping it due", "provider", sc.router.name, "hash", entry.Hash[:min(12, len(entry.Hash))], "backend", bCfg.ID)
+		sc.triggerWarm()
+	}
 
 	if !entry.LCPShrunk && len(entry.SystemMsgs) > 0 {
 		prefixTokens := entry.EstTokens
@@ -1818,6 +1930,25 @@ func (sc *StarterCache) List() []StarterView {
 	return items
 }
 
+// lookupHashLocked resolves an admin-supplied hash: an exact key wins; otherwise
+// the smallest key having hash as a prefix (deterministic, unlike map order).
+// Caller holds sc.mu.
+func (sc *StarterCache) lookupHashLocked(hash string) (string, *StarterEntry) {
+	if e, ok := sc.entries[hash]; ok {
+		return hash, e
+	}
+	best := ""
+	for k := range sc.entries {
+		if strings.HasPrefix(k, hash) && (best == "" || k < best) {
+			best = k
+		}
+	}
+	if best == "" {
+		return "", nil
+	}
+	return best, sc.entries[best]
+}
+
 // Pin updates pinned status (and optional label) on a tracked starter matched by exact or prefix hash.
 func (sc *StarterCache) Pin(hash string, pinned bool, label string) (StarterView, error) {
 	if strings.TrimSpace(hash) == "" {
@@ -1827,21 +1958,18 @@ func (sc *StarterCache) Pin(hash string, pinned bool, label string) (StarterView
 	sc.mu.Lock()
 	var matched *StarterEntry
 	triggerWarm := false
-	for k, e := range sc.entries {
-		if k == hash || strings.HasPrefix(k, hash) {
-			e.Pinned = pinned
-			if pinned && e.LastWarmed.IsZero() {
-				e.NeedsWarm = true
-				e.LastWarmAttempt = time.Time{}
-				triggerWarm = true
-			}
-			if label != "" {
-				e.Label = label
-			}
-			sc.dirty = true
-			matched = e
-			break
+	if _, e := sc.lookupHashLocked(hash); e != nil {
+		e.Pinned = pinned
+		if pinned && e.LastWarmed.IsZero() {
+			e.NeedsWarm = true
+			e.LastWarmAttempt = time.Time{}
+			triggerWarm = true
 		}
+		if label != "" {
+			e.Label = label
+		}
+		sc.dirty = true
+		matched = e
 	}
 	var out StarterView
 	if matched != nil {
@@ -1873,13 +2001,10 @@ func (sc *StarterCache) Delete(hash string) (string, error) {
 	}
 	sc.mu.Lock()
 	deleted := ""
-	for k := range sc.entries {
-		if k == hash || strings.HasPrefix(k, hash) {
-			delete(sc.entries, k)
-			deleted = k
-			sc.dirty = true
-			break
-		}
+	if k, _ := sc.lookupHashLocked(hash); k != "" {
+		delete(sc.entries, k)
+		deleted = k
+		sc.dirty = true
 	}
 	sc.mu.Unlock()
 	if deleted == "" {

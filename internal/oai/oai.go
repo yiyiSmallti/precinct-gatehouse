@@ -253,6 +253,13 @@ func UsageOf(resp Object) (Usage, bool) {
 	if ctd, ok := u["completion_tokens_details"].(map[string]any); ok {
 		us.ReasoningTokens = Int(ctd, "reasoning_tokens")
 	}
+	// counts are never negative: a faulty or untrusted upstream must not be
+	// able to give back metered usage (token budgets, usage pools)
+	for _, n := range []*int{&us.PromptTokens, &us.CompletionTokens, &us.TotalTokens, &us.CachedTokens, &us.ReasoningTokens} {
+		if *n < 0 {
+			*n = 0
+		}
+	}
 	if us.TotalTokens == 0 {
 		us.TotalTokens = us.PromptTokens + us.CompletionTokens
 	}
