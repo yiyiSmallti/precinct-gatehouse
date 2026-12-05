@@ -18,6 +18,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/yiyiSmallti/precinct-gatehouse/internal/store"
 )
 
 // Prefix marks a Gatehouse token, version 1.
@@ -64,9 +66,10 @@ var (
 
 // Issuer signs and verifies tokens.
 type Issuer struct {
-	key []byte
-	db  *sql.DB
-	now func() time.Time
+	key     []byte
+	db      *sql.DB
+	now     func() time.Time
+	revoked *store.Stmt // revocation lookup, run on every Verify
 }
 
 // NewIssuer loads (or creates) <dataDir>/token.key.
@@ -75,7 +78,7 @@ func NewIssuer(dataDir string, db *sql.DB) (*Issuer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Issuer{key: key, db: db, now: time.Now}, nil
+	return &Issuer{key: key, db: db, now: time.Now, revoked: store.NewStmt(db, `SELECT revoked_at FROM tokens WHERE id=?`)}, nil
 }
 
 func loadOrCreateKey(path string) ([]byte, error) {
@@ -159,7 +162,7 @@ func (is *Issuer) Verify(tok string) (Claims, error) {
 		return c, ErrExpired
 	}
 	var revoked sql.NullInt64
-	err = is.db.QueryRow(`SELECT revoked_at FROM tokens WHERE id=?`, c.ID).Scan(&revoked)
+	err = is.revoked.QueryRow(c.ID).Scan(&revoked)
 	if errors.Is(err, sql.ErrNoRows) {
 		return c, ErrUnknown
 	}

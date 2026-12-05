@@ -59,6 +59,7 @@ func startGatewayInDir(t *testing.T, dir, cfg string) *Gateway {
 }
 
 func TestG7KeysAndLimits(t *testing.T) {
+	t.Parallel()
 	rep := newReport(t, "G7-keys-limits", "G7 多 Key 与次数限额",
 		"验证 CLI 管理 `sk-` API Key、启用/禁用/重置、RPM/RPD/并发限额、重启后 RPD 恢复、ght1 并发不再串行，以及请求体上限配置。")
 

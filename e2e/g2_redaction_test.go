@@ -43,6 +43,7 @@ const (
 )
 
 func TestG2Redaction(t *testing.T) {
+	t.Parallel()
 	rep := newReport(t, "G2-redaction", "G2 脱敏",
 		"外部目标 `cloud/strong` 模式为 mask，本地目标为 audit。请求含手机号、身份证、银行卡、客户词典词「星辰科技」、订单号干扰项（11 位，形似手机号）、Never-mask 地址。断言外部假服务收到的请求体、回填后的响应与工具参数、审计文件。")
 	local := startFake(t, "local")
@@ -213,6 +214,7 @@ func firstOf(s []string, prefix string) string {
 // through `gatehouse redact try` and reports per-sample results: the
 // repeatable evidence for recall and false positives of the rule pack.
 func TestRedactionFixtures(t *testing.T) {
+	t.Parallel()
 	rep := newReport(t, "redaction-fixtures", "脱敏规则包样本集",
 		"`fixtures/redaction/samples.tsv` 每行：期望类别（逗号分隔，`-` 表示不应检出）、文本。经 `gatehouse redact try --json` 检测，比较检出类别与期望。")
 	dir := t.TempDir()

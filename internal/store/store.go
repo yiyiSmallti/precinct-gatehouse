@@ -129,7 +129,7 @@ func Open(dataDir string) (*sql.DB, error) {
 		return nil, err
 	}
 	path := filepath.Join(dataDir, "gatehouse.db")
-	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
+	db, err := sql.Open("sqlite", dsn(path))
 	if err != nil {
 		return nil, err
 	}
@@ -190,6 +190,33 @@ func Open(dataDir string) (*sql.DB, error) {
 			db.Close()
 			return nil, fmt.Errorf("migrate %s: %w", path, err)
 		}
+	}
+	return db, nil
+}
+
+func dsn(path string) string {
+	return "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+}
+
+// OpenRelaxed opens a second handle on the database Open already created and
+// migrated, for the high-volume per-request telemetry writes (usage,
+// request_log, the token ledger). It runs with synchronous=NORMAL, which in
+// WAL mode skips the fsync of each commit: the database stays consistent
+// after any crash and an application crash loses nothing, but a power loss
+// or OS crash may drop the last commits made through this handle since the
+// previous checkpoint. Security state (tokens, keys, sessions, the vault)
+// keeps going through the fully synchronous handle from Open, whose next
+// commit syncs the WAL and with it everything written here before.
+func OpenRelaxed(dataDir string) (*sql.DB, error) {
+	path := filepath.Join(dataDir, "gatehouse.db")
+	db, err := sql.Open("sqlite", dsn(path)+"&_pragma=synchronous(NORMAL)")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("open %s: %w", path, err)
 	}
 	return db, nil
 }

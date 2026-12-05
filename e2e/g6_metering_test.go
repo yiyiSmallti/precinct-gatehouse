@@ -127,6 +127,7 @@ func (c *fakeCollector) byToken(metric string) map[string]float64 {
 }
 
 func TestG6Metering(t *testing.T) {
+	t.Parallel()
 	rep := newReport(t, "G6-metering", "G6 计量",
 		"两把令牌在本地与外部模型上发请求（含一次外部宕机后的故障转移与一次分类器之外的直连），网关停止时冲刷 OTLP。用 `gatehouse report --format json` 的按令牌汇总与假 OTLP 收集器收到的累计值逐项核对。")
 	local := startFake(t, "local")

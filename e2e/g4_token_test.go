@@ -23,6 +23,7 @@ routing_groups:
 `
 
 func TestG4Tokens(t *testing.T) {
+	t.Parallel()
 	rep := newReport(t, "G4-tokens", "G4 令牌",
 		"`gatehouse token issue` 签发限范围的短时效令牌，网关按令牌校验签名、有效期、吊销与范围。")
 	fake := startFake(t, "p")

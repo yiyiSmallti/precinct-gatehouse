@@ -43,6 +43,7 @@ redaction:
 `
 
 func TestG9Admin(t *testing.T) {
+	t.Parallel()
 	rep := newReport(t, "G9-admin", "G9 Web 控制面板与管理 API",
 		"验证管理员密码设置、登录鉴权与防暴力破解、CSRF 头校验、API Key 在线增改启停立即生效、请求日志、概览/用量/渠道/脱敏策略接口以及内嵌前端页面。")
 

@@ -41,6 +41,7 @@ redaction:
 `
 
 func TestG10ConfigReload(t *testing.T) {
+	t.Parallel()
 	rep := newReport(t, "G10-config-reload", "G10 配置热重载与在线配置管理",
 		"验证分节保存、原始 YAML 保存、校验与冲突检测、外部文件监听自动重载、版本历史与回滚、Provider Key 数据库存储、测试连通性、在途请求无损以及门禁流统计。")
 

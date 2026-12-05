@@ -119,6 +119,7 @@ func (fb *fakeTierBackend) lastReq() map[string]any {
 }
 
 func TestG12TieredRouter(t *testing.T) {
+	t.Parallel()
 	rep := newReport(t, "G12-tiered-router", "G12 内置分层路由器 (Shadow & Active)",
 		"验证 Shadow 模式旁路对比与日志落盘、热切换至 Active 保留前缀缓存、短/长请求分层、粘性滞回、400 超长自动重试、max_tokens 钳制、tools 规范化、健康探测故障转移以及 Starter 观察/钉选/预热。")
 
@@ -611,6 +612,7 @@ routing_groups:
 }
 
 func TestG12StarterDedupAndAutoWarmup(t *testing.T) {
+	t.Parallel()
 	rep := newReport(t, "G12b-starter-warmup", "G12b Starter 缓存预热去重与自动预热",
 		"验证 Starter 缓存预热的运行期去重（tools JSON 字段顺序差异、LCP 公共前缀合并）、达标后事件驱动即时自动预热（不依赖长周期轮询），以及后端故障恢复后自动重新预热。")
 
@@ -805,7 +807,9 @@ routing_groups:
 			}
 		}
 		if len(stArr) == 1 && totalWarms >= 1 && warmerReqs.Load() >= 1 {
-			if s0, _ := stArr[0].(map[string]any); s0 != nil && fmt.Sprint(s0["last_warmed"]) != "" {
+			// last_warmed is omitted until the warm is recorded, and the starters
+			// list is read before total_warms, so wait for the entry itself.
+			if s0, _ := stArr[0].(map[string]any); s0 != nil && s0["last_warmed"] != nil && s0["last_warmed"] != "" {
 				autoWarmed = true
 				break
 			}
