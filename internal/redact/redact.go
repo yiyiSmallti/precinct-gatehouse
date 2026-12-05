@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -82,6 +83,10 @@ type Engine struct {
 	// Cache holds detector plugin results; callers that rebuild the engine on
 	// reload pass the previous one on, like Vault.
 	Cache *DetectCache
+	// local caches the built-in rule and dictionary findings per text. It
+	// belongs to this engine alone: its results depend on the engine's
+	// internal domains and terms, so a reload starts a new one.
+	local *DetectCache
 }
 
 // New builds the engine. `external` are the running detector plugins and
@@ -89,7 +94,8 @@ type Engine struct {
 func New(cfg config.Redaction, external []ExternalDetector, missing []string) (*Engine, error) {
 	vaultTTL := cfg.VaultTTL.D(24 * time.Hour)
 	e := &Engine{cfg: cfg, rules: rules.New(cfg.InternalDomains), never: map[string]bool{}, external: external, missing: missing,
-		vaultTTL: vaultTTL, Vault: NewVault(vaultTTL), Cache: NewDetectCache(DefaultDetectCacheEntries)}
+		vaultTTL: vaultTTL, Vault: NewVault(vaultTTL), Cache: NewDetectCache(DefaultDetectCacheEntries),
+		local: NewDetectCache(DefaultDetectCacheEntries)}
 	var terms []string
 	for _, t := range cfg.Terms {
 		if t = strings.TrimSpace(t); t != "" {
@@ -296,32 +302,59 @@ func (e *Engine) detect(ctx context.Context, text string, run *detectRun) ([]Fin
 	return out, true, nil
 }
 
-func (e *Engine) detectSegment(ctx context.Context, text string, run *detectRun) ([]Finding, error) {
+// localCacheMin is the shortest text whose built-in findings are cached:
+// shorter texts are scanned again faster than they are hashed and looked up.
+const localCacheMin = 64
+
+// detectLocal runs the built-in rules and the dictionary on text. The result
+// is shared with the cache and must not be modified.
+func (e *Engine) detectLocal(text string) []Finding {
+	var key [32]byte
+	cache := e.local != nil && len(text) >= localCacheMin
+	if cache {
+		key = e.local.key("", text)
+		if fs, ok := e.local.get(key); ok {
+			return fs
+		}
+	}
 	var all []Finding
 	for _, f := range e.rules.Detect(text) {
 		all = append(all, Finding{Kind: f.Kind, Start: f.Start, End: f.End, Source: SourceRules})
 	}
-	// case-insensitive for ASCII; fall back to exact matching when lower-casing
-	// would shift byte offsets
-	lower, fold := rules.LowerSameOffsets(text)
-	if !fold {
-		lower = text
-	}
-	for _, t := range e.terms {
-		lt := t
-		if fold && len(strings.ToLower(t)) == len(t) {
-			lt = strings.ToLower(t)
+	if len(e.terms) > 0 {
+		// case-insensitive for ASCII; fall back to exact matching when lower-casing
+		// would shift byte offsets
+		lower, fold := rules.LowerSameOffsets(text)
+		if !fold {
+			lower = text
 		}
-		for off := 0; ; {
-			i := strings.Index(lower[off:], lt)
-			if i < 0 {
-				break
+		for _, t := range e.terms {
+			lt := t
+			if fold && len(strings.ToLower(t)) == len(t) {
+				lt = strings.ToLower(t)
 			}
-			s := off + i
-			all = append(all, Finding{Kind: Term, Start: s, End: s + len(lt), Source: SourceDictionary})
-			off = s + len(lt)
+			for off := 0; ; {
+				i := strings.Index(lower[off:], lt)
+				if i < 0 {
+					break
+				}
+				s := off + i
+				all = append(all, Finding{Kind: Term, Start: s, End: s + len(lt), Source: SourceDictionary})
+				off = s + len(lt)
+			}
 		}
 	}
+	all = slices.Clip(all)
+	if cache {
+		e.local.put(key, all)
+	}
+	return all
+}
+
+func (e *Engine) detectSegment(ctx context.Context, text string, run *detectRun) ([]Finding, error) {
+	local := e.detectLocal(text)
+	all := make([]Finding, len(local), len(local)+4)
+	copy(all, local)
 	for _, d := range e.external {
 		name := d.Name()
 		if _, ok := run.degraded[name]; ok {
@@ -657,9 +690,9 @@ func redactThinking(req oai.Object, masked map[string]string, fn func(string, in
 // walkRequest applies fn to every text the redaction scope covers: message
 // text (system, user, assistant history, tool results) whatever the shape of
 // the message or content part, message names, tool-call arguments in
-// history, tool descriptions, the end-user id (`user`) and the
-// response_format schema. Model ids, message ids, tool names and image data
-// are left alone.
+// history, tool descriptions, the end-user id (`user`), the
+// response_format schema and the predicted output (prediction.content).
+// Model ids, message ids, tool names and image data are left alone.
 func walkRequest(req oai.Object, fnKeep func(string, int) (string, error)) error {
 	fn := func(s string) (string, error) { return fnKeep(s, 0) }
 	if raw, ok := req["messages"].([]any); ok {
@@ -786,6 +819,39 @@ func walkRequest(req oai.Object, fnKeep func(string, int) (string, error)) error
 			}
 			if err := redactSchemaText(js["schema"], fn); err != nil {
 				return err
+			}
+		}
+	}
+	return redactPrediction(req, fn)
+}
+
+// redactPrediction covers the Predicted Outputs field: prediction.content is
+// text the client sends to the model (usually the file being edited), as a
+// string or as text parts, so it carries the same data as message text.
+func redactPrediction(req oai.Object, fn func(string) (string, error)) error {
+	p, ok := req["prediction"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	switch c := p["content"].(type) {
+	case string:
+		s, err := fn(c)
+		if err != nil {
+			return err
+		}
+		p["content"] = s
+	case []any:
+		for _, part := range c {
+			po, ok := part.(map[string]any)
+			if !ok {
+				continue
+			}
+			if t, ok := po["text"].(string); ok {
+				s, err := fn(t)
+				if err != nil {
+					return err
+				}
+				po["text"] = s
 			}
 		}
 	}

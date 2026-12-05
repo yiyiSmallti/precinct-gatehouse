@@ -88,6 +88,7 @@ func startGatewayLogFile(t *testing.T, dir, cfg, adminBase string, env ...string
 var setupCodeRe = regexp.MustCompile(`setup code ([A-Z0-9]{10})`)
 
 func TestG13TokenQuota(t *testing.T) {
+	t.Parallel()
 	rep := newReport(t, "G13-token-quota", "G13 首次设置与 Token 配额",
 		"验证无管理员时用启动日志中的一次性设置码在网页创建账号；sk- Key 的每日/累计 Token 配额：越线后下一次 429 token_quota_exceeded 并带 Retry-After，重启后由用量账本继续生效，控制台“清零用量”和 CLI 调整配额立即解除；统计接口返回聚合数据。")
 

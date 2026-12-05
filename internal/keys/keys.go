@@ -283,9 +283,16 @@ func (s *Store) Import(plain string, opts CreateOpts) (Key, error) {
 	return s.insertKey(plain, opts)
 }
 
+// errNegativeExpiry: expires_at is a Unix time, 0 meaning never. A negative
+// value would otherwise pass as "no expiry" (Lookup only checks > 0).
+var errNegativeExpiry = fmt.Errorf("expires_at must be >= 0 (0 = never expires)")
+
 func validateCreateOpts(opts CreateOpts) error {
 	if strings.TrimSpace(opts.Name) == "" {
 		return fmt.Errorf("name is required")
+	}
+	if opts.ExpiresAt < 0 {
+		return errNegativeExpiry
 	}
 	return Limits{RPM: opts.RPM, RPD: opts.RPD, Concurrency: opts.Concurrency,
 		TokensDaily: opts.TokensDaily, TokensMonthly: opts.TokensMonthly, TokensTotal: opts.TokensTotal}.validate()
@@ -439,6 +446,9 @@ func (s *Store) Update(id string, p Patch) (Key, error) {
 		cur.Name = n
 	}
 	if p.ExpiresAt != nil {
+		if *p.ExpiresAt < 0 {
+			return Key{}, errNegativeExpiry
+		}
 		cur.ExpiresAt = *p.ExpiresAt
 	}
 	if p.Enabled != nil {

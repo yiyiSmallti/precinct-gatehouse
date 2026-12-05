@@ -52,6 +52,7 @@ const (
 )
 
 func TestG18NERCore(t *testing.T) {
+	t.Parallel()
 	rep := newReport(t, "G18-ner-core", "G18 NER 接入前的核心能力",
 		"检测器插件 `ner`（e2e/fakedetector）模拟模型检测器：张三/李四/王五 记 PERSON、置信度 0.99，赵六 记 PERSON、置信度 0.6。"+
 			"`categories` 把 person 与 secret 都设为 block。网关 A 给 `ner` 配 `min_confidence: {default: 0.8}`、`max_action: mask`、`timeout: 500ms`、`on_error: rules_only`；"+

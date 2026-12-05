@@ -2,6 +2,7 @@ package rules
 
 import (
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -67,12 +68,19 @@ func LowerSameOffsets(s string) (string, bool) {
 	if ascii {
 		return strings.ToLower(s), true
 	}
-	var b strings.Builder
-	b.Grow(len(s))
+	b := make([]byte, 0, len(s))
 	for i := 0; i < len(s); {
+		if c := s[i]; c < utf8.RuneSelf {
+			if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			b = append(b, c)
+			i++
+			continue
+		}
 		r, n := utf8.DecodeRuneInString(s[i:])
 		if r == utf8.RuneError && n == 1 {
-			b.WriteByte(s[i])
+			b = append(b, s[i])
 			i++
 			continue
 		}
@@ -80,10 +88,10 @@ func LowerSameOffsets(s string) (string, bool) {
 		if utf8.RuneLen(l) != n {
 			return "", false
 		}
-		b.WriteRune(l)
+		b = utf8.AppendRune(b, l)
 		i += n
 	}
-	return b.String(), true
+	return string(b), true
 }
 
 // run reports every match of p within its scope, exactly as
@@ -160,30 +168,69 @@ func ifContainsAll(lits ...string) scopeFunc {
 	}
 }
 
-// ifContainsFold is ifContains for a lower-case literal under (?i).
-func ifContainsFold(lit string) scopeFunc {
+// wordStarts scopes a pattern of the form \b(?:lit1...|lit2...|...) to
+// where one of lits occurs after a non-word byte. Every lit must start with
+// an ASCII word character, so \b holds at such a match start exactly when
+// the byte before it is not one; the anchored regexp then runs there, where
+// its own leading \b always holds. fold searches the lower-cased text for
+// lower-case lits, for a (?i) pattern, and falls back to the whole text when
+// lower-casing would shift offsets or a non-ASCII letter folds to ASCII.
+func wordStarts(fold bool, lits ...string) scopeFunc {
 	return func(t *scanText) scope {
-		lower, ok := t.lowerText()
-		if !ok || strings.Contains(lower, lit) {
-			return wholeText
+		s := t.s
+		if fold {
+			lower, ok := t.lowerText()
+			if !ok {
+				return wholeText
+			}
+			s = lower
 		}
-		return scope{spans: [][2]int{}}
+		var starts []int
+		for _, l := range lits {
+			for off := 0; ; {
+				i := strings.Index(s[off:], l)
+				if i < 0 {
+					break
+				}
+				at := off + i
+				if at == 0 || !isWordByte(s[at-1]) {
+					starts = append(starts, at)
+				}
+				off = at + 1
+			}
+		}
+		if len(starts) == 0 {
+			return scope{spans: [][2]int{}}
+		}
+		sort.Ints(starts)
+		return scope{starts: slices.Compact(starts)}
 	}
+}
+
+// byteSet is a set of bytes, for the run scans below.
+type byteSet [256]bool
+
+func newByteSet(in func(c byte) bool) *byteSet {
+	var s byteSet
+	for c := 0; c < 256; c++ {
+		s[c] = in(byte(c))
+	}
+	return &s
 }
 
 // runs returns the maximal runs of bytes accepted by in that satisfy keep.
 // Every match of a pattern whose characters are all accepted by in lies
 // inside one run; when in accepts every \w byte, \b at a run's edges means
 // the same as in the whole text.
-func runs(s string, in func(byte) bool, keep func(i, j int) bool) [][2]int {
+func runs(s string, in *byteSet, keep func(i, j int) bool) [][2]int {
 	out := [][2]int{}
 	for i := 0; i < len(s); {
-		if !in(s[i]) {
+		if !in[s[i]] {
 			i++
 			continue
 		}
 		j := i + 1
-		for j < len(s) && in(s[j]) {
+		for j < len(s) && in[s[j]] {
 			j++
 		}
 		if keep(i, j) {
@@ -194,18 +241,53 @@ func runs(s string, in func(byte) bool, keep func(i, j int) bool) [][2]int {
 	return out
 }
 
+// runsAround returns, in order and without repeats, the maximal runs of
+// bytes accepted by in that contain one of the given [start, end) spans:
+// runs(s, in, keep) where keep is "holds one of the spans", for spans found
+// by a literal search. at must be sorted by start.
+func runsAround(s string, in *byteSet, at [][2]int) [][2]int {
+	out := [][2]int{}
+	for _, sp := range at {
+		k, end := sp[0], sp[1]
+		if n := len(out); n > 0 && k < out[n-1][1] {
+			continue // inside the run already found
+		}
+		if k >= len(s) || !in[s[k]] {
+			continue
+		}
+		i := k
+		for i > 0 && in[s[i-1]] {
+			i--
+		}
+		j := k + 1
+		for j < len(s) && in[s[j]] {
+			j++
+		}
+		if end <= j {
+			out = append(out, [2]int{i, j})
+		}
+	}
+	return out
+}
+
 func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 func isWordByte(c byte) bool {
 	return isDigit(c) || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'
 }
+
+var (
+	digitRunBytes  = newByteSet(func(c byte) bool { return isWordByte(c) || c == '+' || c == '-' || c == ' ' })
+	emailRunBytes  = newByteSet(func(c byte) bool { return isWordByte(c) || strings.IndexByte(".%+-@", c) >= 0 })
+	ipRunBytes     = newByteSet(func(c byte) bool { return isWordByte(c) || c == '.' })
+	domainRunBytes = newByteSet(func(c byte) bool { return isWordByte(c) || c == '.' || c == '-' })
+)
 
 // digitRuns scopes the number patterns (ID card, USCC, phone, bank card),
 // whose characters are ASCII letters, digits, '+', '-' and ' ', and which
 // all need at least six digits.
 func digitRuns(t *scanText) scope {
 	if t.digits == nil {
-		t.digits = runs(t.s,
-			func(c byte) bool { return isWordByte(c) || c == '+' || c == '-' || c == ' ' },
+		t.digits = runs(t.s, digitRunBytes,
 			func(i, j int) bool {
 				n := 0
 				for ; i < j; i++ {
@@ -223,19 +305,25 @@ func digitRuns(t *scanText) scope {
 
 // emailRuns scopes e-mail addresses to runs of address characters with '@'.
 func emailRuns(t *scanText) scope {
-	if !strings.Contains(t.s, "@") {
+	var at [][2]int
+	for off := 0; ; {
+		i := strings.IndexByte(t.s[off:], '@')
+		if i < 0 {
+			break
+		}
+		at = append(at, [2]int{off + i, off + i + 1})
+		off += i + 1
+	}
+	if at == nil {
 		return scope{spans: [][2]int{}}
 	}
-	return scope{spans: runs(t.s,
-		func(c byte) bool { return isWordByte(c) || strings.IndexByte(".%+-@", c) >= 0 },
-		func(i, j int) bool { return strings.IndexByte(t.s[i:j], '@') >= 0 })}
+	return scope{spans: runsAround(t.s, emailRunBytes, at)}
 }
 
 // ipRuns scopes private IPv4 addresses to runs of word bytes and dots that
 // hold at least three dots.
 func ipRuns(t *scanText) scope {
-	return scope{spans: runs(t.s,
-		func(c byte) bool { return isWordByte(c) || c == '.' },
+	return scope{spans: runs(t.s, ipRunBytes,
 		func(i, j int) bool { return strings.Count(t.s[i:j], ".") >= 3 })}
 }
 
@@ -253,19 +341,26 @@ func domainRuns(suffix []string) scopeFunc {
 		if !ok {
 			return wholeText
 		}
-		return scope{spans: runs(t.s,
-			func(c byte) bool { return isWordByte(c) || c == '.' || c == '-' },
-			func(i, j int) bool {
-				if strings.IndexByte(t.s[i:j], '.') < 0 {
-					return false
+		// every suffix starts with '.', so a run holding one has a dot
+		var at [][2]int
+		for _, sfx := range suffix {
+			if sfx == "" {
+				continue
+			}
+			for off := 0; ; {
+				i := strings.Index(lower[off:], sfx)
+				if i < 0 {
+					break
 				}
-				for _, sfx := range suffix {
-					if strings.Contains(lower[i:j], sfx) {
-						return true
-					}
-				}
-				return false
-			})}
+				at = append(at, [2]int{off + i, off + i + len(sfx)})
+				off += i + 1
+			}
+		}
+		if at == nil {
+			return scope{spans: [][2]int{}}
+		}
+		sort.Slice(at, func(i, j int) bool { return at[i][0] < at[j][0] })
+		return scope{spans: runsAround(t.s, domainRunBytes, at)}
 	}
 }
 

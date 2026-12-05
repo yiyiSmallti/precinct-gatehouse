@@ -36,6 +36,7 @@ redaction:
 `
 
 func TestG3FailClosed(t *testing.T) {
+	t.Parallel()
 	rep := newReport(t, "G3-fail-closed", "G3 fail-closed",
 		"检测器插件 `ner`（e2e/fakedetector，go-plugin gRPC 子进程，识别人名 PERSON）被声明为必需（`redaction.detectors: [ner]`）。分三种情况：插件正常、配置里禁用、运行中进程被杀。")
 	local := startFake(t, "local")

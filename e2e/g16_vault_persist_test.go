@@ -37,6 +37,7 @@ const (
 )
 
 func TestG16VaultPersist(t *testing.T) {
+	t.Parallel()
 	rep := newReport(t, "G16-vault-persist", "G16 Vault 加密落盘",
 		"`redaction.vault_persist: true`：占位符对照表写穿到 `<data_dir>/gatehouse.db`（`vault_buckets` / `vault_entries`，值为 AES-256-GCM 密文，密钥由本机 `user.key` 派生）。外部目标 `cloud` 为 mask 模式，规则识别手机号、词典识别 `天穹计划`。第一轮带明文请求，随后完整重启 gatehouse（同一 data_dir），第二轮用户只发上一轮的占位符，假上游原样回显，断言网关从磁盘回填。")
 	cloud := startFake(t, "cloud")

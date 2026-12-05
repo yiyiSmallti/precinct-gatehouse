@@ -107,6 +107,19 @@ func g17Healthz(t *testing.T, g *Gateway) (g17Health, string) {
 	return h, raw
 }
 
+// g17WaitDown waits until /healthz reports the plugin name as not running.
+// A crashed plugin's process exit is noticed asynchronously; without this a
+// fast gateway can take the next request before it is noticed, and that
+// request would then test the dead process's RPC failure, not the
+// crash window this test is about.
+func g17WaitDown(t *testing.T, g *Gateway, name string) {
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if h, _ := g17Healthz(t, g); strings.HasPrefix(h.plugin(name), "restarting") {
+			return
+		}
+	}
+}
+
 // g17Procs lists the plugin processes started for the gateway in dir (their
 // args carry dir); nil on Windows.
 func g17Procs(dir string) []string {
@@ -137,6 +150,7 @@ func g17Until(limit time.Duration, call func() Response, ok func(Response) bool)
 }
 
 func TestG17PluginRestart(t *testing.T) {
+	t.Parallel()
 	rep := newReport(t, "G17-plugin-restart", "G17 插件崩溃自动重启",
 		"每个插件由 supervisor 监控，进程退出后按指数退避重启（1 s 起、翻倍、上限 30 s；稳定运行 30 s 后回到 1 s），重启成功后原子替换 client 与实现。假插件收到指令即 `os.Exit(3)`：检测器 `#crash-detector`、Provider `#crash-provider`、Hooks `#crash-hook`、策略令牌 `tok-crash`。断言崩溃窗口内 fail-closed、上游收不到请求，退避后恢复，`/healthz` 报告状态与重启次数，关停后不留子进程。")
 	local := startFake(t, "local")
@@ -170,6 +184,7 @@ func TestG17PluginRestart(t *testing.T) {
 	n := len(cloud.Requests())
 	r = g.Chat(t, g.Token, map[string]any{"model": "cloud/strong", "messages": msgs("user", "张三 #crash-detector")}, nil)
 	crash := r
+	g17WaitDown(t, g, "ner")
 	r = chat()
 	h, raw := g17Healthz(t, g)
 	rep.Check("检测器崩溃 → 窗口内 503 redaction_unavailable，外部未收到请求", crash.Status == 503 && crash.ErrCode() == "redaction_unavailable" && r.Status == 503 && r.ErrCode() == "redaction_unavailable" && len(cloud.Requests()) == n,
@@ -217,6 +232,7 @@ func TestG17PluginRestart(t *testing.T) {
 	r = ochat()
 	rep.Check("org 基线：策略与 Hooks 正常", r.Status == 200 && strings.Contains(r.Content(), "[hooked:市场部]"), "status=%d 客户端收到：%s", r.Status, r.Content())
 	crash = og.Chat(t, "tok-crash", map[string]any{"model": "auto", "messages": msgs("user", "hi")}, nil)
+	g17WaitDown(t, og, "cloister")
 	n = len(local.Requests())
 	r = ochat()
 	h, raw = g17Healthz(t, og)
@@ -228,6 +244,7 @@ func TestG17PluginRestart(t *testing.T) {
 	rep.Check("策略插件退避后恢复", r.Status == 200 && h.Policy != nil && h.Policy.Available && h.plugin("cloister") == "running/restarts=1", "%.1f s 后 status=%d cloister=%s", took.Seconds(), r.Status, h.plugin("cloister"))
 
 	hc := og.Chat(t, "tok-int", map[string]any{"model": "auto", "messages": msgs("user", "#crash-hook")}, nil)
+	g17WaitDown(t, og, "tagger")
 	n = len(local.Requests())
 	r = ochat()
 	rep.Check("Hooks 插件崩溃 → 窗口内 503，上游未收到请求", hc.Status == 503 && hc.ErrCode() == "hook_failed" && r.Status == 503 && r.ErrCode() == "hook_unavailable" && len(local.Requests()) == n,
