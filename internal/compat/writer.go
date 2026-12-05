@@ -169,11 +169,6 @@ func (cw *Writer) Flush() {
 	}
 }
 
-// Finish completes buffered JSON/error responses or terminates an SSE stream.
-func (cw *Writer) Finish() {
-	cw.FinishContext(context.Background())
-}
-
 // FinishContext completes buffered JSON/error responses or terminates an SSE stream,
 // skipping synthetic failure events when the client has already canceled ctx.
 func (cw *Writer) FinishContext(ctx context.Context) {

@@ -138,15 +138,6 @@ func (r *Registry) Lookup(ref string) (*Provider, string, bool) {
 	return p, model, p != nil
 }
 
-// All returns providers in no particular order.
-func (r *Registry) All() []*Provider {
-	out := make([]*Provider, 0, len(r.byName))
-	for _, p := range r.byName {
-		out = append(out, p)
-	}
-	return out
-}
-
 // Healthy reports whether a model is outside its failure cooldown.
 func (r *Registry) Healthy(ref string) bool {
 	v, ok := r.health.Load(ref)
