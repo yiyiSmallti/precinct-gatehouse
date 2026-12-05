@@ -42,8 +42,11 @@ func New(db *sql.DB) *Meter { return &Meter{db: db} }
 // AddExporter registers an exporter.
 func (m *Meter) AddExporter(e Exporter) { m.exporters = append(m.exporters, e) }
 
-// Add stores a record and forwards it to exporters.
+// Add stores a record and forwards it to exporters. Negative token counts
+// and costs are stored as 0, so TokensUsed never goes down.
 func (m *Meter) Add(r Record) error {
+	r.PromptTokens, r.CompletionTokens, r.CachedTokens = max(r.PromptTokens, 0), max(r.CompletionTokens, 0), max(r.CachedTokens, 0)
+	r.Cost = max(r.Cost, 0)
 	m.mu.Lock()
 	_, err := m.db.Exec(`INSERT INTO usage(request_id,ts,day,token_id,token_name,requested_model,model,target,prompt_tokens,completion_tokens,cached_tokens,cost,status,latency_ms)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
