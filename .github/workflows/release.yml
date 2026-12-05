@@ -1,5 +1,8 @@
 name: release
 
+# A v<version> tag on main publishes a GitHub Release: built here, uploaded
+# to a draft, checked against SHA256SUMS, then published. A manual run only
+# builds (and pushes the mirror image) for testing; it never makes a release.
 on:
   push:
     tags:
@@ -11,11 +14,6 @@ on:
         required: false
         default: ""
         type: string
-      create_github_release:
-        description: "Also publish a GitHub Release when triggered manually"
-        required: false
-        default: false
-        type: boolean
       push_mirror:
         description: "Push artifact OCI image to domestic mirror (CN_REGISTRY_*)"
         required: false
@@ -39,6 +37,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: The tag is on main and not yet published
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "::error::${GITHUB_REF_NAME} is not on main"; exit 1; }
+          if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null) && [ "$draft" != true ]; then
+            echo "::error::${GITHUB_REF_NAME} is already published"; exit 1
+          fi
 
       - uses: actions/setup-go@v5
         with:
@@ -58,7 +70,6 @@ jobs:
         id: meta
         env:
           INPUT_VERSION: ${{ inputs.version }}
-          INPUT_CREATE_RELEASE: ${{ inputs.create_github_release }}
           INPUT_UPDATE_LATEST: ${{ inputs.update_latest }}
         run: |
           set -euo pipefail
@@ -91,10 +102,7 @@ jobs:
             SHOULD_UPDATE_LATEST="true"
           fi
 
-          SHOULD_CREATE_RELEASE="false"
-          if [ "${IS_TAG}" = "true" ] || [ "${INPUT_CREATE_RELEASE}" = "true" ]; then
-            SHOULD_CREATE_RELEASE="true"
-          fi
+          SHOULD_CREATE_RELEASE="${IS_TAG}"
 
           COMMIT="$(git rev-parse HEAD)"
           SHORT_SHA="$(git rev-parse --short=7 HEAD)"
@@ -223,20 +231,22 @@ jobs:
           if [ -f "dist/stage/SIGNATURE" ]; then
             ASSETS+=("dist/stage/SIGNATURE")
           fi
-          if gh release view "${VERSION}" >/dev/null 2>&1; then
-            gh release upload "${VERSION}" "${ASSETS[@]}" --clobber
-          else
-            CREATE_ARGS=(
-              "${VERSION}"
-              "${ASSETS[@]}"
-              --title "${VERSION}"
-              --generate-notes
-            )
-            if [ "${IS_PRERELEASE}" = "true" ]; then
-              CREATE_ARGS+=(--prerelease)
-            fi
-            gh release create "${CREATE_ARGS[@]}"
+          # A draft left by a failed run is reused; a published release was
+          # refused before the build.
+          if ! gh release view "${VERSION}" >/dev/null 2>&1; then
+            gh release create "${VERSION}" --draft --verify-tag --title "${VERSION}" --generate-notes
           fi
+          gh release upload "${VERSION}" "${ASSETS[@]}" --clobber
+
+          ID="$(gh release view "${VERSION}" --json databaseId --jq .databaseId)"
+          EXPECTED="$(for f in "${ASSETS[@]}"; do printf 'sha256:%s  %s\n' "$(sha256sum "$f" | awk '{print $1}')" "$(basename "$f")"; done | sort)"
+          ACTUAL="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${ID}/assets" --paginate \
+            --jq '.[] | select(.state == "uploaded") | "\(.digest)  \(.name)"' | sort)"
+          diff -u <(printf '%s\n' "${EXPECTED}") <(printf '%s\n' "${ACTUAL}")
+
+          LATEST=true
+          if [ "${IS_PRERELEASE}" = "true" ]; then LATEST=false; fi
+          gh release edit "${VERSION}" --draft=false --prerelease="${IS_PRERELEASE}" --latest="${LATEST}"
           echo "published=true" >> "$GITHUB_OUTPUT"
 
       - name: Push domestic mirror OCI artifact image
