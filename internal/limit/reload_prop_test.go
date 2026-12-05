@@ -86,6 +86,43 @@ func (c hookConn) ExecContext(ctx context.Context, query string, args []driver.N
 	return r, err
 }
 
+// The limiter sends charges through a prepared statement (store.Stmt), so
+// a charge reaches the driver as Stmt.ExecContext, not Conn.ExecContext.
+func (c hookConn) Prepare(query string) (driver.Stmt, error) {
+	return c.PrepareContext(context.Background(), query)
+}
+
+func (c hookConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	var st driver.Stmt
+	var err error
+	if p, ok := c.Conn.(driver.ConnPrepareContext); ok {
+		st, err = p.PrepareContext(ctx, query)
+	} else {
+		st, err = c.Conn.Prepare(query)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return hookStmt{Stmt: st, charge: strings.Contains(query, "INSERT INTO key_token_usage")}, nil
+}
+
+type hookStmt struct {
+	driver.Stmt
+	charge bool
+}
+
+func (s hookStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	r, err := s.Stmt.(driver.StmtExecContext).ExecContext(ctx, args)
+	if err == nil && s.charge {
+		fireHook("charge")
+	}
+	return r, err
+}
+
+func (s hookStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	return s.Stmt.(driver.StmtQueryContext).QueryContext(ctx, args)
+}
+
 type hookRows struct{ driver.Rows }
 
 func (r hookRows) Close() error {
