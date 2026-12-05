@@ -142,20 +142,18 @@ func TestProp_ConcurrentChargesSurviveReloads(t *testing.T) {
 		n++
 		key := fmt.Sprintf("h%d", n)
 		lim := New(db)
-		di := rapid.IntRange(0, len(propDays)-1).Draw(t, "day")
-		day := propDays[di]
+		// Days only move forward (the limiter never reloads an earlier
+		// day), so the reload that races a charge is the rollover to the
+		// next day while a charge for the day before is landing.
 		var want int64
-		steps := rapid.IntRange(1, 4).Draw(t, "steps")
+		steps := rapid.IntRange(1, len(propDays)-1).Draw(t, "steps")
 		for i := 0; i < steps; i++ {
+			day, next := propDays[i], propDays[i+1]
 			tok := int64(rapid.IntRange(1, 1000).Draw(t, "tokens"))
-			other := propDays[(di+rapid.IntRange(1, len(propDays)-1).Draw(t, "other"))%len(propDays)]
 			rel, e := lim.Acquire(key, keys.Limits{}, day)
 			if e != nil {
 				t.Fatalf("acquire: %+v", e)
 			}
-			// another day's reader switches the key away, so the next
-			// access to day reloads it from the ledger
-			_ = lim.Snapshot(key, other)
 			order := rapid.SampledFrom([]string{"charge-in-reload", "reload-in-charge", "plain"}).Draw(t, "order")
 			var done chan struct{}
 			switch order {
@@ -163,26 +161,26 @@ func TestProp_ConcurrentChargesSurviveReloads(t *testing.T) {
 				var hook func()
 				hook, done = inject(func() { rel(true, tok) })
 				armHook("reload", hook)
-				_ = lim.Snapshot(key, day)
+				_ = lim.Snapshot(key, next)
 			case "reload-in-charge":
 				var hook func()
-				hook, done = inject(func() { _ = lim.Snapshot(key, day) })
+				hook, done = inject(func() { _ = lim.Snapshot(key, next) })
 				armHook("charge", hook)
 				rel(true, tok)
 			default:
 				rel(true, tok)
-				_ = lim.Snapshot(key, day)
+				_ = lim.Snapshot(key, next)
 			}
 			if done != nil {
 				<-done
 			}
 			armHook("", nil)
 			want += tok
-			// the key is on day now, so this reads the live counters
+			// the key is on next now, so this reads the live counters
 			// without a reload that would hide a lost or doubled charge
-			s := lim.Snapshot(key, day)
-			if s.TokensToday != want || s.TokensTotal != want {
-				t.Fatalf("step %d (%s, %d tokens): today=%d total=%d, want %d", i, order, tok, s.TokensToday, s.TokensTotal, want)
+			s := lim.Snapshot(key, next)
+			if s.TokensToday != 0 || s.TokensTotal != want {
+				t.Fatalf("step %d (%s, %d tokens): today=%d total=%d, want 0 %d", i, order, tok, s.TokensToday, s.TokensTotal, want)
 			}
 		}
 	})

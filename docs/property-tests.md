@@ -268,7 +268,7 @@ rapid 失败时会在 `testdata/rapid/` 下写入 failfile，这些文件不应�
    - 问题：ensureDay 与加锁之间，另一个日期的重新加载切换了 `ks.day`，Acquire 随后把 `tokToday`（跨月时还有 `tokMonth`）清零，但没有重新加载。之后同一天的请求也不会重新加载，与代码注释不符。结果是日额度（以及跨月时的月额度）少计。
    - 反例（依赖竞争）：12-02 的 5 个 worker × 7 次 × 50 token，同时并发查询 11-29、11-30、12-01 的 Snapshot，结果 today=950、total=1750，期望都是 1750。
    - 测试：`TestProp_ConcurrentChargesKeepTodayCounter`
-   - 修复：发现日期被切走时，Acquire 在 ledger 锁下按当天重新加载（`loadDayLocked`），不再把计数清零。
+   - 修复：由不变量修复一并解决：键的当前日期只向前移动，读更早的日期按过去的日子查询，不再把 `ks.day` 切回去，所以 Acquire 不会再看到日期被切走后清零的状态。对应的两个属性测试改为日期只向前取。
 
 另有两项观察，没有写成失败的属性：
 

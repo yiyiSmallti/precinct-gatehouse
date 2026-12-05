@@ -107,14 +107,17 @@ func TestOCISourceCheckAndDownloadWithRedirectAndSignature(t *testing.T) {
 	binBytes := []byte("#!/bin/sh\necho gatehouse v0.2.0\n")
 	binSum := sha256.Sum256(binBytes)
 	binHex := hex.EncodeToString(binSum[:])
-	sumsBytes := []byte(binHex + "  " + binName + "\n")
-	sigBytes := []byte(SignBytes(priv, sumsBytes) + "\n")
 	metaBytes, _ := json.Marshal(ReleaseMeta{
 		Version:      "v0.2.0",
 		Commit:       "deadbeef",
 		BinarySHA256: binHex,
 		Signed:       true,
 	})
+	// The signed SHA256SUMS lists RELEASE_META too, so the signature covers
+	// the version (required while RequireSig is on).
+	metaSum := sha256.Sum256(metaBytes)
+	sumsBytes := []byte(binHex + "  " + binName + "\n" + hex.EncodeToString(metaSum[:]) + "  RELEASE_META\n")
+	sigBytes := []byte(SignBytes(priv, sumsBytes) + "\n")
 
 	layerBytes := buildTestTar(t, true, map[string][]byte{
 		"./" + binName: binBytes,

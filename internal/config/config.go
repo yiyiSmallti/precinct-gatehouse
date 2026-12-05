@@ -726,6 +726,17 @@ func validateTiered(add func(string, ...any), pr *Provider) {
 			add("providers.%s.tiered.backends[%d].promote_at: must be > 0", pr.Name, j)
 		}
 	}
+	// A higher tier must accept at least the input every lower tier accepts;
+	// otherwise routing sends a longer request to a lower tier than a shorter one.
+	for j, b := range t.Backends {
+		for k, lower := range t.Backends {
+			if lower.Tier > 0 && lower.Tier < b.Tier && b.MaxSafeInput > 0 && lower.MaxSafeInput > b.MaxSafeInput {
+				add("providers.%s.tiered.backends[%d].max_safe_input: %d is below %d of lower tier %d backend %q (backends[%d]); max_safe_input must not decrease as tier increases",
+					pr.Name, j, b.MaxSafeInput, lower.MaxSafeInput, lower.Tier, lower.ID, k)
+				break
+			}
+		}
+	}
 	if t.ContextCompress != nil {
 		cc := t.ContextCompress
 		if cc.SummarizerURL != "" && !strings.HasPrefix(cc.SummarizerURL, "http://") && !strings.HasPrefix(cc.SummarizerURL, "https://") {

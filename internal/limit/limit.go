@@ -34,12 +34,21 @@ type Snapshot struct {
 }
 
 type keyState struct {
-	inflight      int
-	rpm           []time.Time
-	day           string
-	todayCount    int
-	todayReserved int
-	initialized   bool
+	inflight   int
+	rpm        []time.Time
+	day        string // only moves forward
+	todayCount int
+	loaded     int // todayCount as loaded from request_log
+	// reserved counts admitted requests per day that are not in todayCount:
+	// those in flight and, for a day other than `day`, those that finished
+	// countable but may not be in request_log yet (pipeline writes the row
+	// after release): ones that finished while the state was on another
+	// day, and the day's in-memory completions when the state moves on.
+	// Counting them again once their rows land only makes a past day
+	// stricter. Kept per day so that a request of a past day never makes the
+	// state forget the current day's requests in flight.
+	reserved    map[string]int
+	initialized bool
 
 	tokToday int64
 	tokMonth int64
@@ -76,38 +85,36 @@ func New(db *sql.DB) *Limiter {
 	}
 }
 
-func (l *Limiter) ensureDay(keyID, day string) error {
+// ensureDay loads keyID's counters for day unless its state is on day. The
+// state only moves forward: for a day before the state's (a request whose
+// time was taken before midnight and that reached Acquire after one of the
+// next day) it returns that day's request_log count with past set and
+// leaves the state alone.
+func (l *Limiter) ensureDay(keyID, day string) (pastCount int, past bool, err error) {
 	l.mu.Lock()
 	ks := l.states[keyID]
 	ready := ks != nil && ks.initialized && ks.day == day
 	l.mu.Unlock()
 	if ready {
-		return nil
+		return 0, false, nil
 	}
 
 	// Never hold l.mu across database access.
 	l.ledgerMu.Lock()
 	defer l.ledgerMu.Unlock()
-	return l.loadDayLocked(keyID, day)
-}
-
-// loadDayLocked loads keyID's counters for day from the database unless the
-// key is already on day. Callers hold l.ledgerMu, so no charge or other
-// reload of the key runs meanwhile.
-func (l *Limiter) loadDayLocked(keyID, day string) error {
 	l.flushUnsavedLocked(keyID)
 	var count int
 	var tokToday, tokMonth, tokTotal int64
 	if l.db != nil {
 		if err := l.db.QueryRow(`SELECT COUNT(*) FROM request_log WHERE key_id=? AND day=? AND admitted=1 AND status<500`, keyID, day).Scan(&count); err != nil {
-			return err
+			return 0, false, err
 		}
 		if err := l.db.QueryRow(`SELECT
 			COALESCE(SUM(CASE WHEN day=? THEN tokens END),0),
 			COALESCE(SUM(CASE WHEN substr(day,1,7)=? THEN tokens END),0),
 			COALESCE(SUM(tokens),0)
 			FROM key_token_usage WHERE key_id=?`, day, day[:7], keyID).Scan(&tokToday, &tokMonth, &tokTotal); err != nil {
-			return err
+			return 0, false, err
 		}
 	}
 	for d, t := range l.unsaved[keyID] {
@@ -122,19 +129,39 @@ func (l *Limiter) loadDayLocked(keyID, day string) error {
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	ks := l.states[keyID]
+	ks = l.states[keyID]
 	if ks == nil {
-		ks = &keyState{}
+		ks = &keyState{reserved: map[string]int{}}
 		l.states[keyID] = ks
 	}
+	if ks.initialized && day < ks.day {
+		return count, true, nil
+	}
 	if !ks.initialized || ks.day != day {
+		ks.leaveDay()
 		ks.day = day
-		ks.todayCount = count
-		ks.todayReserved = 0
+		ks.todayCount, ks.loaded = count, count
 		ks.tokToday, ks.tokMonth, ks.tokTotal = tokToday, tokMonth, tokTotal
 		ks.initialized = true
 	}
-	return nil
+	return 0, false, nil
+}
+
+// leaveDay prepares the state to move past its day: the day's completions
+// counted in memory since the load become reservations of that day, and
+// reservations of earlier days (no stragglers left) are dropped.
+func (ks *keyState) leaveDay() {
+	if !ks.initialized {
+		return
+	}
+	for d := range ks.reserved {
+		if d < ks.day {
+			delete(ks.reserved, d)
+		}
+	}
+	if done := ks.todayCount - ks.loaded; done > 0 {
+		ks.reserved[ks.day] += done
+	}
 }
 
 // Acquire checks concurrency → RPM → RPD → token quotas and admits one
@@ -143,27 +170,39 @@ func (l *Limiter) loadDayLocked(keyID, day string) error {
 // is < 500, and tokens is the prompt + completion tokens the request used.
 func (l *Limiter) Acquire(keyID string, lim keys.Limits, now time.Time) (func(countable bool, tokens int64), *Error) {
 	day := now.Local().Format("2006-01-02")
-	if err := l.ensureDay(keyID, day); err != nil {
-		return nil, &Error{Err: oai.Errorf(http.StatusInternalServerError, "limiter_error", "%v", err)}
-	}
-
-	l.mu.Lock()
-	ks := l.states[keyID]
-	if ks.day != day {
-		// Another day's reload of the key ran between ensureDay and here.
-		// Load this day again, holding l.ledgerMu until the request is
-		// admitted so that no reload can switch the key away meanwhile;
-		// zeroing the counters instead lost the day's usage.
-		l.mu.Unlock()
-		l.ledgerMu.Lock()
-		defer l.ledgerMu.Unlock()
-		if err := l.loadDayLocked(keyID, day); err != nil {
+	var ks *keyState
+	var pastCount int
+	var past bool
+	for try := 0; ; try++ {
+		var err error
+		if pastCount, past, err = l.ensureDay(keyID, day); err != nil {
 			return nil, &Error{Err: oai.Errorf(http.StatusInternalServerError, "limiter_error", "%v", err)}
 		}
 		l.mu.Lock()
 		ks = l.states[keyID]
+		if past || day >= ks.day {
+			break
+		}
+		// another request moved the state past day between the two locks:
+		// load day as a past day
+		l.mu.Unlock()
+		if try >= 2 {
+			return nil, &Error{Err: oai.Errorf(http.StatusInternalServerError, "limiter_error", "day state changed during admission")}
+		}
 	}
 	defer l.mu.Unlock()
+
+	if !past && ks.day != day {
+		// ensureDay just loaded this day; a rollover between the two locks
+		// is reloaded on the next request.
+		if len(ks.day) < 7 || ks.day[:7] != day[:7] {
+			ks.tokMonth = 0
+		}
+		ks.leaveDay()
+		ks.day = day
+		ks.todayCount, ks.loaded = 0, 0
+		ks.tokToday = 0
+	}
 
 	if lim.Concurrency > 0 && ks.inflight >= lim.Concurrency {
 		return nil, &Error{
@@ -186,7 +225,11 @@ func (l *Limiter) Acquire(keyID string, lim keys.Limits, now time.Time) (func(co
 		}
 	}
 
-	if lim.RPD > 0 && (ks.todayCount+ks.todayReserved) >= lim.RPD {
+	used := ks.todayCount + ks.reserved[day]
+	if past {
+		used = pastCount + ks.reserved[day]
+	}
+	if lim.RPD > 0 && used >= lim.RPD {
 		return nil, &Error{
 			Err: oai.Errorf(http.StatusTooManyRequests, "daily_limit_exceeded",
 				"daily request limit (%d) reached for key", lim.RPD),
@@ -199,7 +242,7 @@ func (l *Limiter) Acquire(keyID string, lim keys.Limits, now time.Time) (func(co
 
 	ks.inflight++
 	ks.rpm = append(ks.rpm, now)
-	ks.todayReserved++
+	ks.reserved[day]++
 
 	var once sync.Once
 	return func(countable bool, tokens int64) {
@@ -208,13 +251,20 @@ func (l *Limiter) Acquire(keyID string, lim keys.Limits, now time.Time) (func(co
 			if ks.inflight > 0 {
 				ks.inflight--
 			}
-			if ks.day == day {
-				if ks.todayReserved > 0 {
-					ks.todayReserved--
+			switch {
+			case ks.day == day:
+				if ks.reserved[day] > 0 {
+					ks.reserved[day]--
 				}
 				if countable {
 					ks.todayCount++
 				}
+			case !countable && ks.reserved[day] > 0:
+				// not in request_log's count either
+				ks.reserved[day]--
+			}
+			if ks.reserved[day] == 0 {
+				delete(ks.reserved, day)
 			}
 			l.mu.Unlock()
 			if tokens <= 0 {
@@ -326,7 +376,7 @@ func (l *Limiter) ResetTokens(keyID string) error {
 // Snapshot returns live usage counters for keyID.
 func (l *Limiter) Snapshot(keyID string, now time.Time) Snapshot {
 	day := now.Local().Format("2006-01-02")
-	_ = l.ensureDay(keyID, day)
+	pastCount, past, _ := l.ensureDay(keyID, day)
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -338,8 +388,10 @@ func (l *Limiter) Snapshot(keyID string, now time.Time) Snapshot {
 	todayUsed := 0
 	var tokToday, tokMonth int64
 	if ks.day == day {
-		todayUsed = ks.todayCount + ks.todayReserved
+		todayUsed = ks.todayCount + ks.reserved[day]
 		tokToday = ks.tokToday
+	} else if past {
+		todayUsed = pastCount + ks.reserved[day]
 	}
 	if ks.day[:7] == day[:7] {
 		tokMonth = ks.tokMonth

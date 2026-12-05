@@ -65,8 +65,12 @@ func TestProp_TokenUsageSurvivesLedgerFailuresAndReloads(t *testing.T) {
 			}
 		}
 		steps := rapid.IntRange(1, 16).Draw(t, "steps")
+		// Days only move forward: the limiter keeps one current day and
+		// reports an earlier day as past (no tokens today), as a real clock
+		// never goes back.
+		d := 0
 		for i := 0; i < steps; i++ {
-			d := rapid.IntRange(0, len(propDays)-1).Draw(t, "day")
+			d = rapid.IntRange(d, len(propDays)-1).Draw(t, "day")
 			switch op := rapid.SampledFrom([]string{"charge", "charge", "charge", "fail", "recover", "snapshot", "reset", "restartIfClean"}).Draw(t, "op"); op {
 			case "charge":
 				rel, e := lim.Acquire(key, keys.Limits{}, propDays[d])
@@ -106,9 +110,9 @@ func TestProp_TokenUsageSurvivesLedgerFailuresAndReloads(t *testing.T) {
 		}
 		// recovery: the next charge writes the backlog exactly once
 		setFail(false)
-		rel, _ := lim.Acquire(key, keys.Limits{}, propDays[0])
+		rel, _ := lim.Acquire(key, keys.Limits{}, propDays[d])
 		rel(true, 1)
-		charged[0]++
+		charged[d]++
 		var ledger, want int64
 		if err := db.QueryRow(`SELECT COALESCE(SUM(tokens),0) FROM key_token_usage WHERE key_id=?`, key).Scan(&ledger); err != nil {
 			t.Fatal(err)
