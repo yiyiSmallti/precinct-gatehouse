@@ -71,9 +71,9 @@ go test -tags invariants_cex -race -run InvariantCEX -count=1 -v ./internal/tier
 | INV-A-01 | 除 8 条公开路由外，全部 60 条路由中的 52 条都包在 `s.guard` 内；无 cookie/伪造 cookie → 401，有会话但写请求缺 `X-Gatehouse-Admin` → 403 | admin.go:77–147,189 | go/parser 解析完整路由集 + 逐路由动态请求 | 已证明（对完整有限路由集穷举） | `TestInvariant_AllAdminRoutesGuarded` | — |
 | INV-A-02 | 多租户隔离：org A 管理员不能读写 org B | — | 读代码 + 测试 | 不适用 | `TestInvariant_SingleAdminPrincipal` | 管理端只有一个账号，没有 org/租户/角色维度；`mode: org` 只影响 auth_policy 插件 |
 | INV-A-03 | `Parse → RawCopy → MarshalRaw → Parse` 往返一致且 MarshalRaw 幂等 | config.go:474,526 | 样例（含 YAML 特殊字面量、嵌套 extra_body） | 仅测试未证伪 | `TestInvariant_ConfigMarshalRawRoundTrip` | — |
-| INV-A-04 | GET /admin/api/config 的 raw 原样 PUT 回各 section，配置不变 | config_api.go:75,272 | 样例 + 构造 | **反例**（低） | `TestInvariant_ConfigGetPutSectionsIdempotent`（普通值通过）、`TestInvariantCEX_ExtraBodyBigIntLostOnRoundTrip` | CEX-A3：extra_body 中 9007199254740993 写回成 9.007199254740992e+15 |
+| INV-A-04 | GET /admin/api/config 的 raw 原样 PUT 回各 section，配置不变 | config_api.go:75,272 | 样例 + 构造 | 已修复（反例测试转正） | `admin_invariant_test.go`：`TestInvariant_ConfigGetPutSectionsIdempotent`；`admin_invariant_fixed_test.go`：`TestInvariantCEX_ExtraBodyBigIntLostOnRoundTrip` | CEX-A3：extra_body 中 9007199254740993 写回成 9.007199254740992e+15 |
 | INV-A-05 | `config.Duration` JSON/YAML 往返对边界值成立 | config.go:407,414 | 边界 + 等比抽样 | 仅测试未证伪 | `TestInvariant_DurationRoundTrip` | — |
-| INV-A-06 | 同一真实客户端失败 5 次后被锁（经反向代理时也成立） | auth.go:274；admin.go:218 | 构造 | **反例**（中；信任回环代理头是有意的，取最左 XFF 不是） | `TestInvariantCEX_LockoutBypassViaForwardedFor` | CEX-A1：追加式 XFF 下 12 次失败全是 401 |
-| INV-A-07 | 每 IP 每分钟至多评估 5 次错误口令 | admin.go:218–241；auth.go:144,157 | 24 并发 | **反例**（低/中） | `TestInvariantCEX_LockoutCheckThenActRace` | CEX-A2：24 个并发错误登录全部被评估（401） |
+| INV-A-06 | 同一真实客户端失败 5 次后被锁（经反向代理时也成立） | auth.go:274；admin.go:218 | 构造 | 已修复（反例测试转正） | `admin_invariant_fixed_test.go`：`TestInvariantCEX_LockoutBypassViaForwardedFor` | CEX-A1：追加式 XFF 下 12 次失败全是 401 |
+| INV-A-07 | 每 IP 每分钟至多评估 5 次错误口令 | admin.go:218–241；auth.go:144,157 | 24 并发 | 已修复（反例测试转正） | `admin_invariant_fixed_test.go`：`TestInvariantCEX_LockoutCheckThenActRace` | CEX-A2：24 个并发错误登录全部被评估（401） |
 | INV-A-08 | 非法 section / 过期 base_hash 被拒且磁盘配置与 hash 不变 | config_api.go:272–311 | 7 类非法输入 + 过期 hash | 仅测试未证伪 | `TestInvariant_InvalidOrStaleConfigWriteRejected` | — |
 | INV-A-09 | 首次 setup 恰好成功一次，之后永远 409 | setup.go:57–110 | 8 并发 × 5 轮 `-race` | 仅测试未证伪 | `TestInvariant_SetupExactlyOnce` | — |

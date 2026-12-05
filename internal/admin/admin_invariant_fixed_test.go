@@ -1,10 +1,7 @@
-//go:build invariants_cex
-
 package admin
 
-// 隐式不变量审查（区域 gatehouse-tiered-admin）——admin 包反例测试。
-// 这些测试在当前代码上【预期失败】，失败即反例复现。运行：
-//   go test -tags invariants_cex -race -run InvariantCEX -count=1 -v ./internal/admin/
+// 隐式不变量审查（区域 gatehouse-tiered-admin）——admin 包原反例测试（CEX-A1/A2/A3），
+// 修复后转为普通测试。
 
 import (
 	"encoding/json"
@@ -99,5 +96,28 @@ func TestInvariantCEX_ExtraBodyBigIntLostOnRoundTrip(t *testing.T) {
 	if !strings.Contains(after, "9007199254740993") {
 		i := strings.Index(after, "seed")
 		t.Fatalf("unchanged GET->PUT altered extra_body.seed: want 9007199254740993, written YAML has %q", after[i:i+40])
+	}
+}
+
+// 补充：修复 CEX-A2 后（按 IP 串行化口令评估），同一 IP 的并发正确登录仍全部成功，不会被误锁。
+func TestLockoutSerializationKeepsConcurrentValidLogins(t *testing.T) {
+	srv, _ := invServer(t)
+	const n = 8
+	var wg sync.WaitGroup
+	codes := make(chan int, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, _ := invLogin(t, srv, "192.0.2.20:5555", "")
+			codes <- c
+		}()
+	}
+	wg.Wait()
+	close(codes)
+	for c := range codes {
+		if c != http.StatusOK {
+			t.Fatalf("concurrent valid login from one IP got %d, want 200", c)
+		}
 	}
 }
