@@ -195,6 +195,7 @@ systemctl disable --now gatehouse-pull.timer
    ```
    - 将输出的 `private_key` 写入 GitHub Secrets：`gh secret set UPDATER_SIGNING_KEY --repo <owner>/precinct-gatehouse`
    - 将输出的 `public_key` 填入管理台 **「系统更新」**（或 `config.yaml` 的 `updater.public_key`），并开启 `require_signature: true`。
+   - 签名覆盖范围：发布包内的 `SHA256SUMS` 同时列出 `gatehouse` 与 `RELEASE_META` 的 SHA-256，`SIGNATURE` 是对该 `SHA256SUMS` 的签名，因此版本号也受签名保护。开启 `require_signature: true` 时，GitHub 源会拒绝 `SHA256SUMS` 未列出 `RELEASE_META`（旧签名格式）的发布包，以及 release tag 与已签名 `RELEASE_META.version` 不一致的发布包，以防用旧的合法签名包冒充新版本（降级/重放）。自建发布流程需按 `.github/workflows/release.yml` 先生成 `RELEASE_META`，再生成并签名 `SHA256SUMS`。
 2. **在管理台「系统更新」配置自动更新**（全部参数支持热重载）：
    - 选择制品源（国内 OCI 镜像或 GitHub Releases），填好镜像地址/仓库与密码或 Token（加密保存在本地 SQLite `settings` 表，不以明文回传前端）。
    - 开启「启用定时自动检查」与「发现新版后自动排空并升级」。网关拉取新包并完成 `config check` 预检后，会等待活跃流式请求数归零（或达到 `drain_timeout` 上限）再原子切换并重启。
