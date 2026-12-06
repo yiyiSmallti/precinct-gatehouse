@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"reflect"
 	"strconv"
 	"sync"
@@ -86,11 +87,18 @@ func NewDetectCache(max int) *DetectCache {
 	return c
 }
 
+// key length-prefixes both parts: source itself contains NUL (see source) and
+// text may too, so a NUL separator alone would let two different
+// (source, text) pairs hash the same bytes and share results.
 func (c *DetectCache) key(source, text string) [32]byte {
 	h := sha256.New()
 	h.Write(c.salt[:])
+	var lenBuf [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(lenBuf[:], uint64(len(source)))
+	h.Write(lenBuf[:n])
 	h.Write([]byte(source))
-	h.Write([]byte{0})
+	n = binary.PutUvarint(lenBuf[:], uint64(len(text)))
+	h.Write(lenBuf[:n])
 	h.Write([]byte(text))
 	var k [32]byte
 	h.Sum(k[:0])
