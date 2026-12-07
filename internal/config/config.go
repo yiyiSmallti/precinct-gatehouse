@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -263,6 +264,7 @@ type TieredContextCompress struct {
 type TieredBackend struct {
 	ID               string `yaml:"id" json:"id"`
 	URL              string `yaml:"url" json:"url"`
+	HealthPath       string `yaml:"health_path,omitempty" json:"health_path,omitempty"`
 	Tier             int    `yaml:"tier" json:"tier"`
 	MaxContextTokens int    `yaml:"max_context_tokens,omitempty" json:"max_context_tokens,omitempty"`
 	MaxSafeInput     int    `yaml:"max_safe_input" json:"max_safe_input"`
@@ -718,6 +720,12 @@ func validateTiered(add func(string, ...any), pr *Provider) {
 		}
 		if !strings.HasPrefix(b.URL, "http://") && !strings.HasPrefix(b.URL, "https://") {
 			add("providers.%s.tiered.backends[%d].url: must start with http:// or https://", pr.Name, j)
+		}
+		if b.HealthPath != "" {
+			_, err := url.ParseRequestURI(b.HealthPath)
+			if err != nil || !strings.HasPrefix(b.HealthPath, "/") || strings.HasPrefix(b.HealthPath, "//") || strings.ContainsAny(b.HealthPath, "?# \t\r\n") {
+				add("providers.%s.tiered.backends[%d].health_path: must be a path starting with /, without a query or fragment", pr.Name, j)
+			}
 		}
 		if b.MaxSafeInput <= 0 {
 			add("providers.%s.tiered.backends[%d].max_safe_input: must be > 0", pr.Name, j)

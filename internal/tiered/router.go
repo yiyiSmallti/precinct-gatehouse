@@ -656,7 +656,11 @@ func probeBackendsWithCallback(backends []*BackendState, mode string, cfgMaxTime
 			prevHealthy := b.healthy.Load()
 			bCfg := b.config()
 			probeBase := strings.TrimSuffix(strings.TrimRight(bCfg.URL, "/"), "/v1")
-			req, err := http.NewRequest(http.MethodGet, probeBase+"/get_server_info", nil)
+			healthPath := bCfg.HealthPath
+			if healthPath == "" {
+				healthPath = "/get_server_info"
+			}
+			req, err := http.NewRequest(http.MethodGet, probeBase+healthPath, nil)
 			var resp *http.Response
 			if err == nil {
 				if apiKey != "" {
