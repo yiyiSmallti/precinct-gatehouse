@@ -26,11 +26,15 @@ type fakeTierBackend struct {
 	reqs []map[string]any
 }
 
-func startFakeTierBackend(t *testing.T, id string, ctxErrOnMarker bool) *fakeTierBackend {
+func startFakeTierBackend(t *testing.T, id, healthPath string, ctxErrOnMarker bool) *fakeTierBackend {
 	t.Helper()
 	fb := &fakeTierBackend{id: id}
 	fb.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/get_server_info" {
+		if r.Method == http.MethodGet {
+			if r.URL.Path != healthPath {
+				http.NotFound(w, r)
+				return
+			}
 			if fb.down.Load() {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				_, _ = w.Write([]byte(`{"error":"down"}`))
@@ -123,8 +127,8 @@ func TestG12TieredRouter(t *testing.T) {
 	rep := newReport(t, "G12-tiered-router", "G12 内置分层路由器 (Shadow & Active)",
 		"验证 Shadow 模式旁路对比与日志落盘、热切换至 Active 保留前缀缓存、短/长请求分层、粘性滞回、400 超长自动重试、max_tokens 钳制、tools 规范化、健康探测故障转移以及 Starter 观察/钉选/预热。")
 
-	t1 := startFakeTierBackend(t, "t1", true)
-	t2 := startFakeTierBackend(t, "t2", false)
+	t1 := startFakeTierBackend(t, "t1", "/get_server_info", true)
+	t2 := startFakeTierBackend(t, "t2", "/health", false)
 
 	var shadowHits atomic.Int32
 	shadowBase := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -162,7 +166,8 @@ providers:
           promote_at: 200
           speed_score: 100
         - id: t2
-          url: %s
+          url: %s/v1
+          health_path: /health
           tier: 2
           max_context_tokens: 65536
           max_safe_input: 3800
@@ -262,6 +267,17 @@ routing_groups:
 	}
 	_, tieredShadow, rawTieredShadow := doAdm(http.MethodGet, "/admin/api/tiered", nil)
 	provsSh, _ := tieredShadow["providers"].([]any)
+	if len(provsSh) == 0 {
+		t.Fatalf("expected tiered provider status: %s", rawTieredShadow)
+	}
+	backends, _ := provsSh[0].(map[string]any)["backends"].([]any)
+	probeHealth := map[string]bool{}
+	for _, raw := range backends {
+		backend, _ := raw.(map[string]any)
+		probeHealth[fmt.Sprint(backend["id"])] = backend["healthy"] == true
+	}
+	rep.Check("默认 /get_server_info 与自定义 /health 同时通过健康探测",
+		probeHealth["t1"] && probeHealth["t2"], "health=%v", probeHealth)
 	cachedBeforeHot := 0
 	if len(provsSh) > 0 {
 		if p0, _ := provsSh[0].(map[string]any); p0 != nil {

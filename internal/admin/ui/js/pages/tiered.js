@@ -380,6 +380,16 @@ export function renderTiered(container, ctx) {
                 onInput: (e) => { b.url = e.target.value; },
               })
             ),
+            el('div', { className: 'field' },
+              el('label', { className: 'field-label' }, '健康探针路径'),
+              el('input', {
+                className: 'input input-sm mono',
+                value: b.health_path || '',
+                placeholder: '/get_server_info',
+                dataset: { fieldPath: `${bfp}.health_path` },
+                onInput: (e) => { b.health_path = e.target.value; },
+              })
+            ),
             el('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' } },
               el('div', { className: 'field' },
                 el('label', { className: 'field-label' }, 'Max Safe Input'),
@@ -475,6 +485,7 @@ export function renderTiered(container, ctx) {
         }
         seenIDs.add(b.id);
         b.url = b.url.trim().replace(/\/+$/, '');
+        if (b.health_path !== undefined) b.health_path = b.health_path.trim();
       }
       if (origTiered.mode !== 'active' && draft.mode === 'active') {
         const ok = await confirmModal({
