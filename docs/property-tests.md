@@ -46,7 +46,7 @@ rapid 失败时会在 `testdata/rapid/` 下写入 failfile，这些文件不应�
 
 | id | 来源 | bug | 属性测试 / 不可测原因 | 验证 |
 |---|---|---|---|---|
-| R01 | 5228183 | 小写化后字符宽度变化（如 İ、Ⱥ）时用了小写文本的偏移，导致发现项错位或漏检 | `internal/redact/rules/scan_prop_test.go` `TestProp_LowerSameOffsetsKeepsEveryOffset`、`TestProp_ScopedScanMatchesWholeText` | 是 |
+| R01 | 5228183 | 小写化后字符宽度变化（如 İ、Ⱥ）时用了小写文本的偏移，导致发现项错位或漏检 | `redact/rules/scan_prop_test.go` `TestProp_LowerSameOffsetsKeepsEveryOffset`、`TestProp_ScopedScanMatchesWholeText` | 是 |
 | R02 | 0924490（#1） | 工具参数作为 JSON 字符串时没有按 JSON 脱敏 | `internal/redact/redact_prop_test.go` `TestProp_ToolArgumentsRedactedAsJSON` | 是 |
 | R03 | dcf96e8（#1） | `password=` 等键名上下文中的值（keyed secrets）漏检 | 同上 `TestProp_ToolArgumentsRedactedAsJSON` | 是 |
 | R04 | 68e55e8（#1） | 脱敏 JSON 值时临时加的 “key: ” 上下文前缀被掩码改写，掩码应裁剪到前缀之后（key-prefix masks） | 同上 `TestProp_ToolArgumentsRedactedAsJSON` | 是 |

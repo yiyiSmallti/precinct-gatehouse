@@ -21,9 +21,9 @@ import (
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/live"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/oai"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/redact"
-	"github.com/yiyiSmallti/precinct-gatehouse/internal/redact/rules"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/tiered"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/updater"
+	"github.com/yiyiSmallti/precinct-gatehouse/redact/rules"
 )
 
 //go:embed ui
