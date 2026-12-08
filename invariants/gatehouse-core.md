@@ -17,7 +17,7 @@ config、plugin、oai、compat、provider、live、logfmt、api，以及 `plugin
 - 已修复的反例（普通测试，应全绿）：`go test ./internal/redact/ ./internal/api/ ./internal/limit/ ./internal/token/ ./internal/pipeline/ -run 'Cex|OrgPrincipal|Interleaved' -v`；
   组织隔离在 e2e：`go test ./e2e/ -run TestCexOrgPrincipalIDCollision -v`（会先构建二进制，约 8s）
 - 仍需标签的用例（按设计不修，应失败）：`go test -tags invariants_cex ./internal/api/ -run TestCexOutboundImageURLQuery -v`（图片 URL 查询串原样发出，见 INV-P4）
-- fuzz：`go test ./internal/redact/rules/ -run '^$' -fuzz FuzzInvScopeEquivalence -fuzztime 90s`；
+- fuzz：`(cd redact && go test ./rules/ -run '^$' -fuzz FuzzInvScopeEquivalence -fuzztime 90s)`；
   `go test ./internal/token/ -run '^$' -fuzz FuzzInvTokenVerify -fuzztime 45s`
 - 形式化：见 `invariants/proofs/gatehouse-core/README.md`（TLC 两个配置 + Z3 脚本）
 
@@ -51,7 +51,7 @@ config、plugin、oai、compat、provider、live、logfmt、api，以及 `plugin
 
 | 编号 | 陈述 | 出处 | 方法 | 状态 | 证据 | 反例摘要 |
 |---|---|---|---|---|---|---|
-| INV-S1 | 作用域优化（digitRuns、emailRuns、ipRuns、domainRuns、kvStarts、plateStarts、ifContains*）与对全文 FindAll 的结果完全相同 | rules/scan.go；rules/rules.go Detect | 差分属性测试 20000×4 配置 + fuzz 90s | 仅测试未证伪 | internal/redact/rules/gatehouse_invariant_test.go `TestInvScopeEquivalence`、`FuzzInvScopeEquivalence` | — |
+| INV-S1 | 作用域优化（digitRuns、emailRuns、ipRuns、domainRuns、kvStarts、plateStarts、ifContains*）与对全文 FindAll 的结果完全相同 | rules/scan.go；rules/rules.go Detect | 差分属性测试 20000×4 配置 + fuzz 90s | 仅测试未证伪 | redact/rules/gatehouse_invariant_test.go `TestInvScopeEquivalence`、`FuzzInvScopeEquivalence` | — |
 | INV-S2 | Normalize 幂等；同类别规范化相同的值得到同一占位符 | rules/rules.go:185 | 属性测试 | 仅测试未证伪 | `TestInvNormalizeIdempotent` | 不同值规范化相同的情形见 R10 |
 | INV-S3 | Detect 输出按偏移有序、区间合法且互不重叠 | rules/rules.go Detect | 属性测试（随 S1 一起检查） | 仅测试未证伪 | `TestInvScopeEquivalence` | — |
 | INV-S4 | LowerSameOffsets 返回 ok 时，每个字节偏移不变 | rules/scan.go LowerSameOffsets | 对全部 Unicode 码点穷举 | 已证明 | `TestInvLowerSameOffsetsExhaustive` | — |

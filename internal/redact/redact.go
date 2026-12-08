@@ -12,9 +12,6 @@ package redact
 import (
 	"bufio"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/base32"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,7 +27,8 @@ import (
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/audit"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/config"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/oai"
-	"github.com/yiyiSmallti/precinct-gatehouse/internal/redact/rules"
+	pubredact "github.com/yiyiSmallti/precinct-gatehouse/redact"
+	"github.com/yiyiSmallti/precinct-gatehouse/redact/rules"
 )
 
 // Modes.
@@ -1011,52 +1009,10 @@ func redactJSONText(s string, fnKeep func(string, int) (string, error)) (string,
 	return string(oai.Encode(v)), nil
 }
 
-var b32 = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
-
-// Placeholder returns {{KIND_hash8}} for a value. KIND is the kind as
-// placeholderKind writes it; the hash covers the kind as given.
+// Placeholder returns {{KIND_hash8}} for a value; the format lives in the
+// public redact module so devices mask session transcripts the same way.
 func Placeholder(userKey []byte, kind, value string) string {
-	m := hmac.New(sha256.New, userKey)
-	m.Write([]byte(kind + "\x00" + rules.Normalize(kind, value)))
-	return "{{" + placeholderKind(kind) + "_" + b32.EncodeToString(m.Sum(nil))[:8] + "}}"
-}
-
-var placeholderKindRe = regexp.MustCompile(`^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$`)
-
-// placeholderKind writes a kind the way RestoreText reads it back: upper-case
-// ASCII letters and digits in words joined by single underscores, starting
-// with a letter. Built-in kinds are already so; a detector plugin's kind
-// ("person", "Person", "ADDR2", "人名") is upper-cased, other characters
-// become word breaks, and a kind with no ASCII letter or digit is written
-// PII. Kinds written alike still get different hashes.
-func placeholderKind(kind string) string {
-	if placeholderKindRe.MatchString(kind) {
-		return kind
-	}
-	var b strings.Builder
-	brk := false
-	for _, r := range kind {
-		if r >= 'a' && r <= 'z' {
-			r -= 'a' - 'A'
-		}
-		if r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
-			if brk && b.Len() > 0 {
-				b.WriteByte('_')
-			}
-			brk = false
-			b.WriteRune(r)
-			continue
-		}
-		brk = true
-	}
-	k := b.String()
-	switch {
-	case k == "":
-		return "PII"
-	case k[0] >= '0' && k[0] <= '9':
-		return "K" + k
-	}
-	return k
+	return pubredact.Placeholder(userKey, kind, value)
 }
 
 // placeholderRe also takes a placeholder the model wrote with one brace, an

@@ -11,7 +11,7 @@ import (
 
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/config"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/oai"
-	"github.com/yiyiSmallti/precinct-gatehouse/internal/redact/rules"
+	"github.com/yiyiSmallti/precinct-gatehouse/redact/rules"
 )
 
 // CEX-R6（原标“设计如此、高风险”，已修复：适配器本就丢弃 thinking 签名，改写文本不破坏任何东西）：

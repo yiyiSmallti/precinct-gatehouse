@@ -23,6 +23,12 @@ jobs:
         run: go test -count=1 ./internal/...
       - name: end-to-end (G1–G4, G6, redaction fixtures)
         run: go test -count=1 -v ./e2e/
+      - name: public redaction module (redact/, used by Alcove)
+        working-directory: redact
+        run: |
+          test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+          go vet ./...
+          go test -count=1 ./...
       - name: cross-build
         env:
           CGO_ENABLED: "0"

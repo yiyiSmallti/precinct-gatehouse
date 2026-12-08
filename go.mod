@@ -6,6 +6,7 @@ require (
 	github.com/hashicorp/go-hclog v1.6.3
 	github.com/hashicorp/go-plugin v1.8.0
 	github.com/ledongthuc/pdf v0.0.0-20261020125853-5e46805f718e
+	github.com/yiyiSmallti/precinct-gatehouse/redact v0.0.0-00010101000000-000000000000
 	github.com/zalando/go-keyring v0.2.8
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp v1.47.0
@@ -51,3 +52,6 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
+
+// The public redaction module lives in this repository (redact/go.mod).
+replace github.com/yiyiSmallti/precinct-gatehouse/redact => ./redact

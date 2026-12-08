@@ -24,7 +24,7 @@ internal/pipeline          每请求流水线：auth → policy → route → re
 internal/policy            租户上下文解析（personal 内置单用户；org 委托策略插件）、允许路由组、数据分级硬约束、自带 API 判定
 internal/route             路由组（order/usage）、意图路由（规则、分类器调用、useEffort）、同回合决策缓存（按 session 标签）
 internal/redact            detect（规则包、词典、Never-mask、检测器插件、NER 可选）→ decide → mask（键控哈希占位）→ vault → restore
-internal/redact/rules      中国手机号、身份证（校验）、银行卡（Luhn）、统一社会信用代码、车牌、邮箱、内网 IP/域名、密钥形态、上下文例外
+redact/rules（公开模块） 中国手机号、身份证（校验）、银行卡（Luhn）、统一社会信用代码、车牌、邮箱、内网 IP/域名、密钥形态、上下文例外
 internal/provider          OpenAI 兼容出站、超时与重试、健康状态供 order 组使用
 internal/token             网关令牌：签发（HMAC 或 Ed25519）、校验、范围（groups/models/tokens/data_class/ttl）
 internal/meter             按令牌归因、SQLite 汇总、OTLP 导出、预算与优先级队列的钩子位
