@@ -97,9 +97,11 @@ vi mirror.env
 
 ## 4. 日常发版流程
 
-### 方式一：打版本 Tag 正式发布（推荐）
+### 方式一：改 VERSION 合并即发版（推荐）
 
-Tag 必须打在 `main` 上已合并的提交，不在 `main` 上或该版本已发布时 workflow 直接失败：
+版本号记在仓库根目录的 `VERSION`（不带 `v`，如 `0.2.19`；带 `-` 的如 `0.2.19-rc.3` 发成预发布）。在 PR 里改它，合并到 `main` 后 `release.yml` 自动跑：`v<VERSION>` 还没有 tag 就在合并提交上打 tag 并接着发布；已有 tag 就什么都不做。
+
+也可以手动打 tag，tag 必须打在 `main` 上已合并的提交且与 `VERSION` 一致，否则 workflow 直接失败：
 
 ```bash
 git fetch origin
