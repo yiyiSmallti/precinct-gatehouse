@@ -6,6 +6,7 @@ package provider
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"net/http"
@@ -23,6 +24,18 @@ const Cooldown = 30 * time.Second
 type ctxKey int
 
 const compressHdrCtxKey ctxKey = 1
+
+// WithSession scopes OpenCode Go routing to the authenticated caller and
+// conversation. The upstream never receives a raw tenant or conversation ID.
+func WithSession(ctx context.Context, caller, session string) context.Context {
+	if session == "" {
+		return ctx
+	}
+	digest := sha256.Sum256([]byte(caller + "\x00" + session))
+	return context.WithValue(ctx, sessionKey{}, fmt.Sprintf("%x", digest[:]))
+}
+
+type sessionKey struct{}
 
 type compressHeaders struct {
 	noCompress      string
@@ -190,6 +203,11 @@ func (p *Provider) Chat(ctx context.Context, body []byte) (*http.Response, error
 		return nil, &UpstreamError{Err: err}
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if strings.EqualFold(req.URL.Hostname(), "opencode.ai") || p.Name == "opencode-go" {
+		if id, _ := ctx.Value(sessionKey{}).(string); id != "" {
+			req.Header.Set("X-Opencode-Session", id)
+		}
+	}
 	if p.key != "" {
 		req.Header.Set("Authorization", "Bearer "+p.key)
 	}

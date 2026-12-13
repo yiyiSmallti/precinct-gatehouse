@@ -94,6 +94,16 @@ func DecodeAnthropic(body []byte) (oai.Object, string, error) {
 	if th, ok := in["thinking"].(map[string]any); ok && oai.Str(th, "type") == "enabled" {
 		out["reasoning_effort"] = "high"
 	}
+	// Preserve explicit effort across the Messages → Chat conversion.
+	// Older clients only signal enabled thinking, retaining the high default.
+	if cfg, ok := in["output_config"].(map[string]any); ok {
+		switch effort := oai.Str(cfg, "effort"); effort {
+		case "minimal", "low", "medium", "high", "xhigh", "max":
+			out["reasoning_effort"] = effort
+		case "off", "none":
+			out["reasoning_effort"] = "none"
+		}
+	}
 	if md, ok := in["metadata"].(map[string]any); ok {
 		if uid := oai.Str(md, "user_id"); uid != "" {
 			out["user"] = uid
