@@ -230,3 +230,8 @@ func (p *Provider) Chat(ctx context.Context, body []byte) (*http.Response, error
 	}
 	return resp, nil
 }
+
+// Device sends the buffered, already masked completion through the active device.
+func Device(call func(context.Context, []byte) (*http.Response, error)) *Provider {
+	return &Provider{Name: "alcove-device", Target: "byo_api", plug: call}
+}

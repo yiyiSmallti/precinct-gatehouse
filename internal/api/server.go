@@ -387,6 +387,7 @@ func New(cfg *config.Config, version string, log *slog.Logger) (*Server, error) 
 
 	mux := http.NewServeMux()
 	mux.Handle("POST /v1/chat/completions", p)
+	mux.HandleFunc("POST /v1/device", p.Device)
 	mux.HandleFunc("POST /v1/responses", s.openaiResponses)
 	mux.HandleFunc("POST /v1/messages", s.anthropicMessages)
 	mux.HandleFunc("POST /v1/messages/count_tokens", s.anthropicCountTokens)

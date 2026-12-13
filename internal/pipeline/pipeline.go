@@ -56,6 +56,7 @@ const (
 
 // Pipeline holds the shared components.
 type Pipeline struct {
+	devices               deviceQueue
 	Live                  *live.Manager
 	Tokens                *token.Issuer
 	Keys                  *keys.Store
@@ -420,7 +421,11 @@ func (p *Pipeline) handleOrg(ctx context.Context, st *reqState, r *http.Request,
 	st.rec.OnBehalfOf, st.rec.InstanceID, st.rec.WorkspaceID, st.rec.PolicyVersion = pc.OnBehalfOf, pc.InstanceID, pc.WorkspaceID, pc.PolicyVersion
 
 	allowed := p.orgAllowed(st.snap, pc)
-	if group != "" {
+	if channel := r.Header.Get(deviceHeader); channel != "" {
+		if _, e := hex.DecodeString(channel); e != nil || len(channel) != 64 || !canUseDevice(pc, pc.DataClass) {
+			return oai.Errorf(403, "device_denied", "personal models unavailable for this workspace")
+		}
+	} else if group != "" {
 		if !contains(pc.AllowedGroups, group) {
 			return oai.Errorf(http.StatusForbidden, "model_not_allowed", "policy does not allow group %q for %s", group, pc.User)
 		}
@@ -623,33 +628,45 @@ func (p *Pipeline) serve(ctx context.Context, st *reqState, r *http.Request, req
 	// failover candidate's share it, so a detector that failed under
 	// on_error: rules_only is waited for once and every report names it
 	redactCtx := redact.WithRequestScope(ctx)
-	dec, err := st.snap.Router.Decide(redactCtx, req, route.Meta{Source: st.rec.Source, Session: session, DataClass: dataClass, Now: time.Now()})
-	if err != nil {
-		var um route.ErrUnknownModel
-		if errors.As(err, &um) {
-			return oai.Errorf(http.StatusNotFound, "model_not_found", "%v", err)
+	channel := r.Header.Get(deviceHeader)
+	var dec route.Decision
+	var cands []string
+	if channel != "" {
+		if !canUseDevice(st.org, dataClass) {
+			return oai.Errorf(403, "device_denied", "personal models unavailable for this workspace")
 		}
-		return err
-	}
-	st.rec.Group, st.rec.Rule, st.rec.RuleReason, st.rec.Effort = dec.Group, dec.Rule, dec.Reason, dec.Effort
-	if dec.ClassifierModel != "" {
-		p.meterClassifier(st, dec)
-	}
-	cands := p.orderCandidates(st.snap, dec.Candidates, dataClass)
-	if allowed != nil {
-		var keep []string
-		for _, c := range cands {
-			if allowed[c] {
-				keep = append(keep, c)
+		cands = []string{requested}
+		st.rec.Rule = "alcove-device"
+	} else {
+		var err error
+		dec, err = st.snap.Router.Decide(redactCtx, req, route.Meta{Source: st.rec.Source, Session: session, DataClass: dataClass, Now: time.Now()})
+		if err != nil {
+			var um route.ErrUnknownModel
+			if errors.As(err, &um) {
+				return oai.Errorf(http.StatusNotFound, "model_not_found", "%v", err)
 			}
+			return err
 		}
-		if len(keep) == 0 && len(cands) > 0 {
-			return oai.Errorf(http.StatusForbidden, "model_not_allowed", "routing for %q selected only models outside the policy's allowed groups", requested)
+		st.rec.Group, st.rec.Rule, st.rec.RuleReason, st.rec.Effort = dec.Group, dec.Rule, dec.Reason, dec.Effort
+		if dec.ClassifierModel != "" {
+			p.meterClassifier(st, dec)
 		}
-		cands = keep
-	}
-	if len(cands) == 0 {
-		return oai.Errorf(http.StatusForbidden, "no_allowed_target", "data class %s may only use local models and none is configured for %q; refusing rather than sending it outside", dataClass, requested)
+		cands = p.orderCandidates(st.snap, dec.Candidates, dataClass)
+		if allowed != nil {
+			var keep []string
+			for _, c := range cands {
+				if allowed[c] {
+					keep = append(keep, c)
+				}
+			}
+			if len(keep) == 0 && len(cands) > 0 {
+				return oai.Errorf(http.StatusForbidden, "model_not_allowed", "routing for %q selected only models outside the policy's allowed groups", requested)
+			}
+			cands = keep
+		}
+		if len(cands) == 0 {
+			return oai.Errorf(http.StatusForbidden, "no_allowed_target", "data class %s may only use local models and none is configured for %q; refusing rather than sending it outside", dataClass, requested)
+		}
 	}
 	h := st.w.Header()
 	h.Set("X-Gatehouse-Group", ascii(dec.Group))
@@ -666,7 +683,16 @@ func (p *Pipeline) serve(ctx context.Context, st *reqState, r *http.Request, req
 	var lastErr *provider.UpstreamError
 	for _, ref := range cands {
 		prov, model, _ := st.snap.Reg.Lookup(ref)
+		if channel != "" {
+			model = requested
+			prov = provider.Device(func(ctx context.Context, body []byte) (*http.Response, error) {
+				return p.devices.call(ctx, st.id, scopeFor(st.org, channel, requested), body)
+			})
+		}
 		mode := st.snap.Redactor.Mode(prov.Target, dataClass)
+		if channel != "" && mode != redact.ModeBlock {
+			mode = redact.ModeMask
+		}
 		out := oai.Clone(req).(map[string]any)
 		out["model"] = model
 		if e := effortParam(dec.Effort); e != "" {
@@ -687,6 +713,9 @@ func (p *Pipeline) serve(ctx context.Context, st *reqState, r *http.Request, req
 				return oai.Errorf(re.Status, re.Code, "%s", re.Msg)
 			}
 			return rerr
+		}
+		if channel != "" && (mode == redact.ModeBlock || len(res.Report.Alerts) > 0 || oai.HasImage(out)) {
+			return oai.Errorf(403, "device_redaction_unavailable", "cannot send this request to a personal model safely")
 		}
 		if res.Changed {
 			redact.AddHint(out)
