@@ -713,6 +713,7 @@ func (p *Pipeline) serve(ctx context.Context, st *reqState, r *http.Request, req
 			r.Header.Get("X-No-Compress"),
 			r.Header.Get("X-Context-Compress"),
 		)
+		reqCtx = provider.WithSession(reqCtx, st.claims.ID, session)
 		resp, err := p.callProviderWithKeepalive(reqCtx, st, prov, oai.Encode(out), clientStream, upStream)
 		if err != nil {
 			var ue *provider.UpstreamError
