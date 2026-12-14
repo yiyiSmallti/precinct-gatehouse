@@ -100,7 +100,7 @@ func (v Vault) Access(ctx context.Context, id, owner, base string) (Auth, error)
 	lock.Lock()
 	defer lock.Unlock()
 	a, err := v.Load(id)
-	if err != nil || owner != "" && a.Owner != owner || base == "" || Base(a.Kind) != base || a.Access == "" {
+	if err != nil || a.Owner != owner || base == "" || Base(a.Kind) != base || a.Access == "" {
 		return Auth{}, errors.New("订阅账户不可用或归属不符")
 	}
 	if (a.Kind == "chatgpt" || a.Kind == CodexKind) && time.Until(a.Expiry) < 90*time.Second {

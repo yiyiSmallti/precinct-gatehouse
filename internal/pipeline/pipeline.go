@@ -665,7 +665,7 @@ func (p *Pipeline) serve(ctx context.Context, st *reqState, r *http.Request, req
 		scoped := make([]string, 0, len(cands))
 		for _, ref := range cands {
 			pr, _, ok := st.snap.Reg.Lookup(ref)
-			if ok && pr.Subscription != "" && st.org != nil && (requested != ref || !CanUsePlan(st.org, pr.Owner, dataClass)) {
+			if ok && !planCandidate(st.org, pr.Owner, pr.Subscription != "", requested, ref, dataClass) {
 				continue
 			}
 			if ok && (pr.Owner == "" || pr.Owner == owner) {
@@ -1396,4 +1396,19 @@ func (p *Pipeline) callProviderWithKeepalive(ctx context.Context, st *reqState, 
 			}
 		}
 	}
+}
+
+// planCandidate reports whether a routed channel may serve the caller. A
+// subscription bound to a member is only that member's, and only when the
+// caller addressed provider/model explicitly. A channel the organization
+// itself signed in binds no one: it routes through the ordinary policy like
+// any other channel. All of it needs a workspace that may use external models.
+func planCandidate(org *policy.Context, owner string, subscription bool, requested, ref, class string) bool {
+	if org == nil || !subscription {
+		return true
+	}
+	if !CanUsePlan(org, owner, class) {
+		return false
+	}
+	return owner == "" || requested == ref
 }

@@ -854,11 +854,11 @@ func (c *Config) Validate() []string {
 			// personal mode, an organization member in org mode — or to no one:
 			// a channel the organization itself signed in is open to its
 			// members.
-			validOwner := pr.Owner == ""
+			validOwner := strings.HasPrefix(pr.Owner, "key:") && len(pr.Owner) > 4
 			if c.Mode == "org" {
-				validOwner = validOwner || strings.HasPrefix(pr.Owner, "org:") && strings.Contains(pr.Owner, "/") && len(pr.Owner) > 6
-			} else {
-				validOwner = validOwner || strings.HasPrefix(pr.Owner, "key:") && len(pr.Owner) > 4
+				// The organization's own channel binds no member; a personal
+				// channel is always bound to the key that may use it.
+				validOwner = pr.Owner == "" || strings.HasPrefix(pr.Owner, "org:") && strings.Contains(pr.Owner, "/") && len(pr.Owner) > 6
 			}
 			// A personal channel signs into the Codex plan (chatgpt.com's
 			// backend); the org binding keeps the direct-token API. Either
