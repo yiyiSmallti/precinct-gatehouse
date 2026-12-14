@@ -42,6 +42,7 @@ import (
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/provider"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/redact"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/route"
+	"github.com/yiyiSmallti/precinct-gatehouse/internal/subscription"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/tiered"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/token"
 	sdk "github.com/yiyiSmallti/precinct-gatehouse/plugin"
@@ -148,6 +149,7 @@ type principal struct {
 }
 
 type reqState struct {
+	reviewOwner   string
 	id            string
 	start         time.Time
 	snap          *live.Snapshot
@@ -292,6 +294,9 @@ func (p *Pipeline) handle(ctx context.Context, st *reqState, r *http.Request) er
 		return oai.Errorf(http.StatusUnauthorized, "missing_token", "missing gateway token (Authorization: Bearer <token>)")
 	}
 	if p.Policy != nil {
+		if strings.HasPrefix(tok, subscription.ReviewPrefix) {
+			return p.handleReview(ctx, st, r, tok)
+		}
 		if strings.HasPrefix(tok, "sk-") {
 			return oai.Errorf(http.StatusUnauthorized, "invalid_token", "api keys are not supported in org mode")
 		}
@@ -421,6 +426,12 @@ func (p *Pipeline) handleOrg(ctx context.Context, st *reqState, r *http.Request,
 	st.rec.OnBehalfOf, st.rec.InstanceID, st.rec.WorkspaceID, st.rec.PolicyVersion = pc.OnBehalfOf, pc.InstanceID, pc.WorkspaceID, pc.PolicyVersion
 
 	allowed := p.orgAllowed(st.snap, pc)
+	if pr, model, ok := st.snap.Reg.Lookup(requested); ok && pr.Subscription != "" {
+		if !CanUsePlan(pc, pr.Owner, pc.DataClass) || !contains(pr.Models, model) {
+			return oai.Errorf(403, "model_not_allowed", "subscription not allowed")
+		}
+		allowed[requested] = true
+	}
 	if channel := r.Header.Get(deviceHeader); channel != "" {
 		if _, e := hex.DecodeString(channel); e != nil || len(channel) != 64 || !canUseDevice(pc, pc.DataClass) {
 			return oai.Errorf(403, "device_denied", "personal models unavailable for this workspace")
@@ -632,6 +643,12 @@ func (p *Pipeline) serve(ctx context.Context, st *reqState, r *http.Request, req
 	var dec route.Decision
 	var cands []string
 	owner := "key:" + st.claims.ID
+	if st.org != nil {
+		owner = st.claims.ID
+	}
+	if st.reviewOwner != "" {
+		owner = st.reviewOwner
+	}
 	if channel != "" {
 		if !canUseDevice(st.org, dataClass) {
 			return oai.Errorf(403, "device_denied", "personal models unavailable for this workspace")
@@ -656,6 +673,9 @@ func (p *Pipeline) serve(ctx context.Context, st *reqState, r *http.Request, req
 		scoped := make([]string, 0, len(cands))
 		for _, ref := range cands {
 			pr, _, ok := st.snap.Reg.Lookup(ref)
+			if ok && pr.Subscription != "" && st.org != nil && (requested != ref || !CanUsePlan(st.org, pr.Owner, dataClass)) {
+				continue
+			}
 			if ok && (pr.Owner == "" || pr.Owner == owner) {
 				scoped = append(scoped, ref)
 			}

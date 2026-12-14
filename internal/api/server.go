@@ -36,6 +36,7 @@ import (
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/redact"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/route"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/store"
+	"github.com/yiyiSmallti/precinct-gatehouse/internal/subscription"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/tiered"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/token"
 	sdk "github.com/yiyiSmallti/precinct-gatehouse/plugin"
@@ -226,6 +227,7 @@ func New(cfg *config.Config, version string, log *slog.Logger) (*Server, error) 
 		if err != nil {
 			return nil, err
 		}
+		reg.SetSubscriptionStorage(subscription.Storage(nextCfg.Mode == "org", db, userKey))
 		for _, pc := range nextCfg.Providers {
 			if pc.Tiered != nil {
 				tr, err := hub.Transport(pc.Name, pc.Target, pc.Tiered, nil)
@@ -527,7 +529,35 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	snap := s.Live.Current()
 	tok := pipeline.Bearer(r)
 	var claims token.Claims
+	var orgPC *policy.Context
 	if pol := s.Pipeline.Policy; pol != nil {
+		if strings.HasPrefix(tok, subscription.ReviewPrefix) {
+			if subscription.ReviewCatalog(tok) {
+				data := []map[string]string{}
+				for _, pr := range snap.Cfg.Providers {
+					if pr.Subscription != "" && pr.ReviewLogin != "" && len(pr.Models) > 0 {
+						data = append(data, map[string]string{"login": pr.ReviewLogin, "id": pr.Name + "/" + pr.Models[0]})
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", "no-store")
+				w.Write(oai.Encode(map[string]any{"data": data}))
+				return
+			}
+			login := subscription.VerifyReview(tok)
+			if login == "" {
+				oai.WriteError(w, oai.Errorf(401, "invalid_review_identity", "invalid review identity"))
+				return
+			}
+			data := []map[string]string{}
+			if ref, _ := pipeline.ReviewModel(snap.Cfg, login); ref != "" {
+				data = append(data, map[string]string{"id": ref, "object": "model"})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Write(oai.Encode(map[string]any{"object": "list", "data": data}))
+			return
+		}
 		if strings.HasPrefix(tok, "sk-") {
 			oai.WriteError(w, oai.Errorf(http.StatusUnauthorized, "invalid_token", "api keys are not supported in org mode"))
 			return
@@ -542,6 +572,7 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
+		orgPC = pc
 		// empty lists mean "nothing" in org mode, unlike personal token scopes
 		claims.Scope = token.Scope{Groups: append([]string{"\x00"}, pc.AllowedGroups...), Models: append([]string{"\x00"}, pc.Models...)}
 		for _, g := range pc.AllowedGroups {
@@ -559,6 +590,7 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 			oai.WriteError(w, oai.Errorf(http.StatusUnauthorized, code, "%v", err))
 			return
 		}
+		claims.ID = k.ID
 		claims.Scope = token.Scope{Models: k.Models, Groups: k.Groups}
 	} else {
 		c, err := s.Pipeline.Tokens.Verify(tok)
@@ -595,6 +627,19 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for _, pc := range cfg.Providers {
+		if pc.Subscription != "" {
+			if orgPC != nil {
+				if pipeline.CanUsePlan(orgPC, pc.Owner, orgPC.DataClass) {
+					for _, m := range pc.Models {
+						addID(pc.Name + "/" + m)
+					}
+				}
+				continue
+			}
+			if pc.Owner != "key:"+claims.ID {
+				continue
+			}
+		}
 		for _, m := range pc.Models {
 			ref := pc.Name + "/" + m
 			if claims.Scope.AllowsModel(ref, false) {
@@ -614,6 +659,9 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 			allowed = claims.Scope.AllowsModel(a.Use, true)
 		default:
 			allowed = claims.Scope.AllowsModel(a.Use, false)
+			if pr, _, ok := snap.Reg.Lookup(a.Use); ok && pr.Subscription != "" {
+				allowed = orgPC == nil && pr.Owner == "key:"+claims.ID && allowed
+			}
 		}
 		if allowed {
 			addID(a.Match)

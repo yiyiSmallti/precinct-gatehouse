@@ -71,18 +71,19 @@ type Registry struct {
 
 // Provider is one upstream.
 type Provider struct {
-	Owner, Subscription string
-	Name                string
-	BaseURL             string
-	Target              string
-	Models              []string
-	Pricing             map[string]config.Pricing
-	SystemPrompt        string
-	ExtraBody           map[string]any
-	SSEKeepaliveSec     int
-	key                 string
-	client              *http.Client
-	plug                func(ctx context.Context, body []byte) (*http.Response, error)
+	Owner, Subscription, ReviewLogin string
+	vault                            subscription.Vault
+	Name                             string
+	BaseURL                          string
+	Target                           string
+	Models                           []string
+	Pricing                          map[string]config.Pricing
+	SystemPrompt                     string
+	ExtraBody                        map[string]any
+	SSEKeepaliveSec                  int
+	key                              string
+	client                           *http.Client
+	plug                             func(ctx context.Context, body []byte) (*http.Response, error)
 }
 
 // SetPlugin routes a provider's calls to a provider plugin.
@@ -113,7 +114,7 @@ func NewRegistry(cfg *config.Config, resolve func(ref string) (string, error)) (
 			sseKeepaliveSec = pc.Tiered.SSEKeepaliveSec
 		}
 		r.byName[pc.Name] = &Provider{
-			Owner: pc.Owner, Subscription: pc.Subscription, Name: pc.Name, BaseURL: baseURL, Target: pc.Target, Models: pc.Models, Pricing: pc.Pricing,
+			ReviewLogin: pc.ReviewLogin, Owner: pc.Owner, Subscription: pc.Subscription, Name: pc.Name, BaseURL: baseURL, Target: pc.Target, Models: pc.Models, Pricing: pc.Pricing,
 			SystemPrompt: pc.SystemPrompt, ExtraBody: pc.ExtraBody, SSEKeepaliveSec: sseKeepaliveSec, key: key,
 			client: &http.Client{
 				Transport: upstreamTransport,
@@ -207,7 +208,7 @@ func (p *Provider) Chat(ctx context.Context, body []byte) (*http.Response, error
 			return nil, &UpstreamError{Status: 403}
 		}
 		var err error
-		key, err = subscription.Access(ctx, p.Subscription, p.Owner, p.BaseURL)
+		key, err = p.vault.Access(ctx, p.Subscription, p.Owner, p.BaseURL, p.ReviewLogin)
 		if err != nil {
 			return nil, &UpstreamError{Status: 403, Err: err}
 		}
@@ -293,4 +294,12 @@ func ProbePlan(ctx context.Context, a subscription.Account, model string) error 
 		return errors.New("模型没有返回有效文本")
 	}
 	return nil
+}
+
+func (r *Registry) SetSubscriptionStorage(v subscription.Vault) {
+	for _, pr := range r.byName {
+		if pr.Subscription != "" {
+			pr.vault = v
+		}
+	}
 }

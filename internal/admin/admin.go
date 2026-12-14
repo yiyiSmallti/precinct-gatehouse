@@ -47,13 +47,14 @@ type Deps struct {
 
 // Server serves the /admin/ Web UI and /admin/api/* JSON API.
 type Server struct {
-	logins   sync.Map
-	deps     Deps
-	auth     *authStore
-	setup    setupState
-	astrlink astrlinkState
-	ui       fs.FS
-	mux      *http.ServeMux
+	logins    sync.Map
+	callbacks sync.Map
+	deps      Deps
+	auth      *authStore
+	setup     setupState
+	astrlink  astrlinkState
+	ui        fs.FS
+	mux       *http.ServeMux
 }
 
 // New constructs an admin HTTP handler.
@@ -77,6 +78,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) routes() {
+	s.mux.HandleFunc("GET /auth/callback", s.orgCallback)
 	s.mux.HandleFunc("POST /admin/api/subscriptions/{action}", s.guard(s.subscriptionAction))
 	s.mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {

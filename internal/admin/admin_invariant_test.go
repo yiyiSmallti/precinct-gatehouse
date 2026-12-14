@@ -63,6 +63,7 @@ func invParseRoutes(t testing.TB) []invRoute {
 
 // 公开路由白名单（无需会话）。新增任何不在此列且未包 guard 的路由都会让 INV-A-01 失败。
 var invPublicRoutes = map[string]bool{
+	"GET /auth/callback":           true, // OAuth 回调只允许回环地址，校验一次性 state 和发起浏览器的专属 Cookie。绑定仍需管理员会话。
 	"GET /":                        true,
 	"GET /admin":                   true,
 	"GET /admin/":                  true, // 内嵌静态资源

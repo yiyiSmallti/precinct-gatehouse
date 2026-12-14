@@ -21,17 +21,19 @@ import (
 )
 
 type pendingLogin struct {
-	mu       sync.Mutex
-	session  [32]byte
-	previous string
-	server   *http.Server
-	account  subscription.Account
-	models   []string
-	message  string
-	used     bool
+	mu            sync.Mutex
+	session       [32]byte
+	previous      string
+	close         func()
+	owner, review string
+	account       subscription.Account
+	models        []string
+	message       string
+	used          bool
 }
 type planRequest struct {
 	Kind, Name, Previous, Owner, ID, Hash string
+	Review                                string
 	Models                                []string
 }
 
@@ -46,9 +48,32 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 	cookie, _ := r.Cookie(cookieName)
 	session := sha256.Sum256([]byte(cookie.Value))
 	current := s.deps.Live.Current().Cfg
+	org := current.Mode == "org"
+	vault := subscription.Storage(org, s.deps.DB, s.deps.UserKey)
 	action := r.PathValue("action")
 	if action == "options" {
-		writeJSON(w, 200, map[string]any{"mode": current.Mode})
+		var members []string
+		if org {
+			rows, err := s.deps.DB.Query("SELECT DISTINCT token_id FROM usage WHERE token_id LIKE 'org:%' AND status BETWEEN 200 AND 299 ORDER BY token_id")
+			if err != nil {
+				fail("无法读取成员列表")
+				return
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var id string
+				if rows.Scan(&id) != nil {
+					fail("成员记录不可用")
+					return
+				}
+				members = append(members, id)
+			}
+			if rows.Err() != nil {
+				fail("成员列表不完整")
+				return
+			}
+		}
+		writeJSON(w, 200, map[string]any{"mode": current.Mode, "members": members, "review": subscription.ReviewReady()})
 		return
 	}
 	var f *pendingLogin
@@ -65,7 +90,7 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 		f = raw.(*pendingLogin)
 		if action == "cancel" {
 			s.logins.Delete(q.ID)
-			f.server.Close()
+			f.close()
 			writeJSON(w, 200, map[string]bool{"ok": true})
 			return
 		}
@@ -90,37 +115,61 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 	}
 	if action == "start" {
 		host, _, _ := net.SplitHostPort(r.RemoteAddr)
-		if current.Mode == "org" || !net.ParseIP(host).IsLoopback() || !config.IsLoopbackURL("http://"+r.Host) {
-			fail("ChatGPT 个人登录需要在本机个人网关打开")
+		if !net.ParseIP(host).IsLoopback() || !config.IsLoopbackURL("http://"+r.Host) {
+			fail("请通过本机回环地址打开管理台")
+			return
+		}
+		if org {
+			if !strings.HasPrefix(r.Host, "127.0.0.1:") || r.TLS != nil {
+				fail("请从 127.0.0.1 的本机转发端口登录")
+				return
+			}
+			if !validOrgOwner(q.Owner) {
+				fail("请指定订阅本人的组织和成员 ID")
+				return
+			}
+			if q.Review != "" && !subscription.ReviewReady() {
+				fail("尚未配置审查 Bot 身份")
+				return
+			}
+		} else if q.Review != "" {
+			fail("个人模式不接受审查服务")
 			return
 		}
 		a := subscription.Account{Kind: "chatgpt"}
 		if q.Previous != "" {
 			var err error
-			a, err = subscription.Load(q.Previous)
-			if err != nil || a.Kind != "chatgpt" {
+			a, err = vault.Load(q.Previous)
+			if err != nil || a.Kind != "chatgpt" || org && a.Owner != q.Owner {
 				fail("原账户不可用")
 				return
 			}
 		}
-		ln, err := net.Listen("tcp4", "127.0.0.1:0")
-		if err != nil {
-			fail("无法启动本机授权回调")
-			return
+		addr := r.Host
+		var ln net.Listener
+		var err error
+		if !org {
+			ln, err = net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				fail("无法启动本机授权回调")
+				return
+			}
+			addr = ln.Addr().String()
 		}
-		login, link, err := subscription.Start("http://"+ln.Addr().String()+"/auth/callback", a)
+		login, link, err := vault.Start("http://"+addr+"/auth/callback", a)
 		if err != nil {
-			ln.Close()
+			if ln != nil {
+				ln.Close()
+			}
 			fail(err.Error())
 			return
 		}
 		id := uuid.NewString()
-		mux := http.NewServeMux()
-		f = &pendingLogin{session: session, previous: q.Previous, server: &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 90 * time.Second}}
-		mux.HandleFunc("GET /auth/callback", func(out http.ResponseWriter, cb *http.Request) {
+		f = &pendingLogin{session: session, previous: q.Previous, owner: q.Owner, review: q.Review}
+		callback := func(out http.ResponseWriter, cb *http.Request) {
 			out.Header().Set("Cache-Control", "no-store")
 			out.Header().Set("Referrer-Policy", "no-referrer")
-			if cb.Host != ln.Addr().String() || cb.URL.Query().Get("state") != login.State {
+			if cb.Host != addr || cb.URL.Query().Get("state") != login.State {
 				http.Error(out, "Invalid callback", 400)
 				return
 			}
@@ -132,7 +181,9 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 			}
 			f.used = true
 			f.mu.Unlock()
-			defer ln.Close()
+			if ln != nil {
+				defer ln.Close()
+			}
 			ctx, cancel := context.WithTimeout(cb.Context(), 65*time.Second)
 			defer cancel()
 			var models []string
@@ -150,16 +201,38 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 			f.account = a
 			f.models = models
 			fmt.Fprint(out, "登录成功，请返回 Gatehouse 选择模型并保存。")
-		})
+		}
+		if org {
+			// A forwarded console is already listening on the browser's loopback port.
+			// Bind the callback to this browser as well as the one-use authorization state.
+			cookieName := "gh_login_" + login.State
+			proof := uuid.NewString()
+			http.SetCookie(w, &http.Cookie{Name: cookieName, Value: proof, Path: "/auth/callback", MaxAge: 300, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+			s.callbacks.Store(login.State, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				c, err := r.Cookie(cookieName)
+				if err != nil || c.Value != proof {
+					http.Error(w, "Wrong browser", 403)
+					return
+				}
+				http.SetCookie(w, &http.Cookie{Name: cookieName, Path: "/auth/callback", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+				callback(w, r)
+			}))
+			f.close = func() { s.callbacks.Delete(login.State) }
+		} else {
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /auth/callback", callback)
+			srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 90 * time.Second}
+			f.close = func() { srv.Close() }
+			go func() {
+				if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+					f.mu.Lock()
+					f.message = "本机回调服务不可用"
+					f.mu.Unlock()
+				}
+			}()
+		}
 		s.logins.Store(id, f)
-		time.AfterFunc(5*time.Minute, func() { s.logins.Delete(id); f.server.Close() })
-		go func() {
-			if err := f.server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
-				f.mu.Lock()
-				f.message = "本机回调服务不可用"
-				f.mu.Unlock()
-			}
-		}()
+		time.AfterFunc(5*time.Minute, func() { s.logins.Delete(id); f.close() })
 		writeJSON(w, 200, map[string]string{"id": id, "url": link})
 		return
 	}
@@ -175,14 +248,21 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 		fail("请选择账户和模型")
 		return
 	}
-	if current.Mode == "org" || !strings.HasPrefix(q.Owner, "key:") {
-		fail("请选择调用密钥")
-		return
-	}
-	k, err := s.deps.Keys.Get(strings.TrimPrefix(q.Owner, "key:"))
-	if err != nil || !k.Enabled || k.ExpiresAt > 0 && k.ExpiresAt <= time.Now().Unix() {
-		fail("调用密钥不可用")
-		return
+	if org {
+		if f == nil || q.Owner != f.owner || q.Review != f.review || !validOrgOwner(q.Owner) {
+			fail("订阅归属或审查身份已变更，请重新授权")
+			return
+		}
+	} else {
+		if !strings.HasPrefix(q.Owner, "key:") {
+			fail("请选择调用密钥")
+			return
+		}
+		k, err := s.deps.Keys.Get(strings.TrimPrefix(q.Owner, "key:"))
+		if err != nil || !k.Enabled || k.ExpiresAt > 0 && k.ExpiresAt <= time.Now().Unix() {
+			fail("调用密钥不可用")
+			return
+		}
 	}
 	if f == nil || len(f.models) == 0 || q.Previous != f.previous || q.Kind != f.account.Kind {
 		fail("请先完成对应账户登录")
@@ -196,6 +276,7 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 	}
 	a := f.account
 	a.Owner = q.Owner
+	a.Review = q.Review
 	if q.Hash != current.Hash() {
 		fail("配置已变更，请刷新")
 		return
@@ -214,11 +295,13 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 		return
 	}
 	if s.applyPlan(w, q, &a) {
+		f.close()
 		s.logins.Delete(q.ID)
 	}
 }
 
 func (s *Server) applyPlan(w http.ResponseWriter, q planRequest, a *subscription.Account) bool {
+	vault := subscription.Storage(s.deps.Live.Current().Cfg.Mode == "org", s.deps.DB, s.deps.UserKey)
 	id := uuid.NewString()
 	res, err := s.deps.Live.ApplySerialized("web:providers", q.Hash, func(prev *live.Snapshot) ([]byte, func(), error) {
 		raw := prev.Cfg.RawCopy()
@@ -241,30 +324,46 @@ func (s *Server) applyPlan(w http.ResponseWriter, q planRequest, a *subscription
 			b, e := config.MarshalRaw(raw)
 			return b, nil, e
 		}
-		p := config.Provider{Name: q.Name, Owner: a.Owner, Subscription: id, BaseURL: subscription.Base(a.Kind), Target: "external", Models: q.Models}
+		p := config.Provider{ReviewLogin: q.Review, Name: q.Name, Owner: a.Owner, Subscription: id, BaseURL: subscription.Base(a.Kind), Target: "external", Models: q.Models}
 		if idx < 0 {
 			raw.Providers = append(raw.Providers, p)
 		} else {
 			raw.Providers[idx].Subscription = id
 			raw.Providers[idx].Models = q.Models
+			raw.Providers[idx].ReviewLogin = q.Review
 		}
 		b, e := config.MarshalRaw(raw)
 		if e != nil {
 			return nil, nil, e
 		}
-		if e = a.Save(id); e != nil {
-			return nil, nil, errors.New("系统钥匙串不可用，未保存渠道")
+		if e = vault.Save(id, *a); e != nil {
+			return nil, nil, errors.New("订阅凭据存储不可用，未保存渠道")
 		}
-		return b, func() { subscription.Forget(id) }, nil
+		return b, func() { vault.Forget(id) }, nil
 	})
 	if err != nil {
 		s.writeApplyErr(w, err)
 		return false
 	}
-	if q.Previous != "" && subscription.Forget(q.Previous) != nil {
-		writeJSON(w, 200, map[string]any{"ok": true, "warning": "配置已生效，旧凭据清理失败，请检查系统钥匙串"})
+	if q.Previous != "" && vault.Forget(q.Previous) != nil {
+		writeJSON(w, 200, map[string]any{"ok": true, "warning": "配置已生效，旧凭据清理失败，请检查订阅存储"})
 		return true
 	}
 	s.writeApplyOK(w, res)
 	return true
+}
+
+func validOrgOwner(id string) bool {
+	tenant, user, ok := strings.Cut(strings.TrimPrefix(id, "org:"), "/")
+	return strings.HasPrefix(id, "org:") && ok && tenant != "" && user != "" && len(id) <= 240 && !strings.ContainsAny(user, "/") && !strings.ContainsAny(id, " \t\r\n\x00|")
+}
+
+func (s *Server) orgCallback(w http.ResponseWriter, r *http.Request) {
+	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	handler, ok := s.callbacks.Load(r.URL.Query().Get("state"))
+	if !ok || !net.ParseIP(host).IsLoopback() {
+		http.Error(w, "Invalid or expired login", 400)
+		return
+	}
+	handler.(http.HandlerFunc)(w, r)
 }

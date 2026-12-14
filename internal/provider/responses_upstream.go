@@ -72,6 +72,20 @@ func responsesRequest(body []byte) ([]byte, error) {
 	if e := req["reasoning_effort"]; e != nil {
 		out["reasoning"] = wireMap{"effort": e}
 	}
+	// Preserve the structured output contract requested by Codex reviews.
+	if format, ok := req["response_format"].(wireMap); ok {
+		switch format["type"] {
+		case "json_schema":
+			schema, _ := format["json_schema"].(wireMap)
+			if schema == nil {
+				return nil, errors.New("invalid structured response schema")
+			}
+			schema["type"] = "json_schema"
+			out["text"] = wireMap{"format": schema}
+		case "json_object":
+			out["text"] = wireMap{"format": wireMap{"type": "json_object"}}
+		}
+	}
 	if tools, ok := req["tools"].([]any); ok {
 		for i, t := range tools {
 			tool, _ := t.(wireMap)

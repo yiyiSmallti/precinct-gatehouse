@@ -202,6 +202,7 @@ type Org struct {
 
 // Provider is one OpenAI-compatible upstream, or a provider plugin.
 type Provider struct {
+	ReviewLogin  string `yaml:"review_login,omitempty" json:"review_login,omitempty"`
 	Subscription string `yaml:"subscription,omitempty" json:"subscription,omitempty"`
 	Owner        string `yaml:"owner,omitempty" json:"owner,omitempty"`
 
@@ -647,6 +648,7 @@ func (c *Config) applyDefaults() {
 	}
 }
 
+var reviewLoginRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 var loopbackRe = regexp.MustCompile(`^https?://(127\.\d+\.\d+\.\d+|localhost|\[::1\])(:\d+)?(/|$)`)
 
 // IsLoopbackURL reports whether u points to a loopback host (127.x.x.x, localhost, or [::1]).
@@ -808,6 +810,7 @@ func (c *Config) Validate() []string {
 	case c.Mode != "org" && policies > 0:
 		add("plugins: auth_policy plugins are only used in org mode")
 	}
+	reviewers := map[string]bool{}
 	provs := map[string]*Provider{}
 	for i := range c.Providers {
 		pr := &c.Providers[i]
@@ -837,8 +840,21 @@ func (c *Config) Validate() []string {
 		if pr.Target != "local" && pr.Target != "external" {
 			add("providers.%s.target: must be local or external", pr.Name)
 		}
-		if pr.Subscription != "" || pr.Owner != "" {
-			if c.Mode == "org" || !strings.HasPrefix(pr.Owner, "key:") || len(pr.Owner) == 4 || pr.BaseURL != "https://api.openai.com/v1" || pr.Subscription == "" || pr.Target != "external" || pr.Plugin != "" || pr.Tiered != nil || pr.KeyRef != "" || len(pr.Models) == 0 {
+		if pr.Subscription != "" || pr.Owner != "" || pr.ReviewLogin != "" {
+			validOwner := strings.HasPrefix(pr.Owner, "key:") && len(pr.Owner) > 4 && pr.ReviewLogin == ""
+			if c.Mode == "org" {
+				validOwner = strings.HasPrefix(pr.Owner, "org:") && strings.Contains(pr.Owner, "/") && len(pr.Owner) > 6
+				if pr.ReviewLogin != "" {
+					if reviewers[pr.ReviewLogin] {
+						add("providers.%s: review login already bound", pr.Name)
+					}
+					reviewers[pr.ReviewLogin] = true
+				}
+				if pr.ReviewLogin != "" && (!reviewLoginRE.MatchString(pr.ReviewLogin) || strings.ToLower(pr.ReviewLogin) != pr.ReviewLogin) {
+					add("providers.%s: invalid review login", pr.Name)
+				}
+			}
+			if !validOwner || pr.BaseURL != "https://api.openai.com/v1" || pr.Subscription == "" || pr.Target != "external" || pr.Plugin != "" || pr.Tiered != nil || pr.KeyRef != "" || len(pr.Models) == 0 {
 				add("providers.%s: personal subscriptions require an owner, external target and models without plugins or other keys", pr.Name)
 			}
 		}

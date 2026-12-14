@@ -19,7 +19,7 @@ export function chooseProvider(manual, paint) {
     title: '添加模型渠道',
     body: stack(
       button('使用 ChatGPT 登录', () => openPlan(paint), true),
-      hint('适用于本机个人网关。登录后选择账户可用的 GPT 模型。'),
+      hint('登录后选择 GPT 模型。组织模式下仅绑定订阅本人。'),
       button('API Key / 自定义渠道', manual),
       hint('手动配置上游地址、模型、插件或本地服务。'),
     ),
@@ -41,6 +41,10 @@ export async function openPlan(paint, old) {
   const hash = store.baseHash;
   let id, timer;
   const name = input({ value: old?.name || '', placeholder: '渠道名称', readOnly: !!old });
+  let org = false;
+  const member = input({ placeholder: 'org:租户/成员 ID', list: 'subscription-members', autocomplete: 'off', readOnly: !!old });
+  const review = input({ placeholder: '订阅本人在 Gitea 的登录名', autocomplete: 'off' });
+  const bot = el('input', { type: 'checkbox', checked: !!old?.review_login });
   const select = el('select', { className: 'input', disabled: !!old });
   const status = el('div', { role: 'status', className: 'field-hint' });
   const choices = stack();
@@ -50,12 +54,22 @@ export async function openPlan(paint, old) {
     id = null;
   };
   const login = button('使用 ChatGPT 登录', async () => {
+    if (org && !/^org:[^/|\s]+\/[^/|\s]+$/.test(member.value.trim())) {
+      status.textContent = '请指定订阅本人的组织成员 ID。';
+      return;
+    }
+    if (org && bot.checked && !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(review.value.trim().toLowerCase())) {
+      status.textContent = '请填写本人的 Gitea 登录名。';
+      return;
+    }
     cancel();
+    member.disabled = bot.disabled = review.disabled = true;
     clear(choices);
     login.disabled = save.disabled = true;
     status.textContent = '正在启动本机授权…';
     try {
-      const result = await post('start', { kind: 'chatgpt', previous: old?.subscription });
+      const result = await post('start', { kind: 'chatgpt', previous: old?.subscription,
+        owner: owner.value.trim(), review: org && bot.checked ? review.value.trim().toLowerCase() : '' });
       id = result.id;
       if (!status.isConnected) return cancel();
       const authorize = el('a', { href: result.url, target: '_blank', rel: 'noopener noreferrer' }, '打开官方授权页 ↗');
@@ -78,10 +92,11 @@ export async function openPlan(paint, old) {
     } catch (e) {
       status.textContent = e.message;
       cancel();
-      login.disabled = false;
+      login.disabled = member.disabled = review.disabled = false;
+      bot.disabled = !bot.dataset.ready;
     }
   });
-  const owner = select;
+  let owner = select;
   const save = button('验证并应用', async () => {
     const selected = [...choices.querySelectorAll(':checked')].map(i => i.value);
     if (!name.value.trim() || !owner.value || !selected.length) {
@@ -95,6 +110,7 @@ export async function openPlan(paint, old) {
         id, hash, kind: 'chatgpt',
         name: name.value.trim(), previous: old?.subscription,
         models: selected, owner: owner.value.trim(),
+        review: org && bot.checked ? review.value.trim().toLowerCase() : '',
       });
       id = null;
       closeDrawer();
@@ -112,9 +128,35 @@ export async function openPlan(paint, old) {
   openDrawer({ title: old ? '重新绑定账户' : 'ChatGPT 订阅',
     body, footer: save, onClose: cancel });
   try {
-    const { mode } = await post('options');
-    if (mode === 'org' || !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) {
-      body.replaceChildren(hint('该授权使用本机回调。请从运行个人网关的电脑使用本机地址访问，组织网关暂不支持。'));
+    const options = await post('options');
+    const { mode } = options;
+    org = mode === 'org';
+    if (org) {
+      if (location.hostname !== '127.0.0.1' || location.protocol !== 'http:') {
+        body.replaceChildren(hint('请通过安全隧道在 http://127.0.0.1 的管理台登录，浏览器回调将复用这个端口。'));
+        return;
+      }
+      owner = member;
+      member.value = old?.owner || '';
+      const members = el('datalist', { id: 'subscription-members' },
+        ...(options.members || []).map(value => el('option', { value })));
+      review.value = old?.review_login || '';
+      const reviewer = field('仅审查此 Gitea 账号本人的 PR', review);
+      const showReview = () => { reviewer.style.display = bot.checked ? '' : 'none'; };
+      bot.onchange = showReview;
+      if (options.review) bot.dataset.ready = '1';
+      bot.disabled = !options.review;
+      showReview();
+      body.replaceChildren(field('渠道名称', name), field('订阅本人 · 组织成员 ID', member), members,
+        hint('选择有调用记录的本人账号，或输入完整成员 ID。仅该成员的合规工作区可见，不加入公共路由组。'),
+        el('label', null, bot, ' 允许本人的 Codex 审查 Bot 使用首个选中模型'), reviewer,
+        !options.review ? hint('未配置审查服务公钥，Bot 未启用。') : null,
+        hint('请由订阅本人在此浏览器授权。凭据加密存放在网关，验证首个模型会消耗订阅额度。'),
+        login, status, choices);
+      return;
+    }
+    if (!['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) {
+      body.replaceChildren(hint('请从运行个人网关的电脑使用本机地址访问。'));
       return;
     }
     const { keys } = await api.listKeys();

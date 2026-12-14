@@ -33,41 +33,36 @@ func Base(kind string) string {
 	switch kind {
 	case "chatgpt":
 		return resource
-
 	}
 	return ""
 }
 
 type Account struct {
+	Review                                          string
 	Kind, Owner, Subject, ClientID, Access, Refresh string
 	Expiry                                          time.Time
 }
 
-func (a Account) Save(id string) error {
+func (v Vault) Save(id string, a Account) error {
 	b, err := json.Marshal(a)
 	if err != nil {
 		return err
 	}
-	return keyring.Set(service, "account-"+id, string(b))
+	return v.write("account-"+id, string(b))
 }
-func Forget(id string) error {
-	lock.Lock()
-	defer lock.Unlock()
-	return keyring.Delete(service, "account-"+id)
-}
-func Load(id string) (Account, error) {
+func (v Vault) Load(id string) (Account, error) {
 	var a Account
-	raw, err := keyring.Get(service, "account-"+id)
+	raw, err := v.read("account-" + id)
 	if err == nil {
 		err = json.Unmarshal([]byte(raw), &a)
 	}
 	return a, err
 }
-func Access(ctx context.Context, id, owner, base string) (string, error) {
+func (v Vault) Access(ctx context.Context, id, owner, base, review string) (string, error) {
 	lock.Lock()
 	defer lock.Unlock()
-	a, err := Load(id)
-	if err != nil || owner == "" || a.Owner != owner || base == "" || Base(a.Kind) != base || a.Access == "" {
+	a, err := v.Load(id)
+	if err != nil || owner == "" || a.Owner != owner || a.Review != review || base == "" || Base(a.Kind) != base || a.Access == "" {
 		return "", errors.New("订阅账户不可用或归属不符")
 	}
 	if a.Kind == "chatgpt" && time.Until(a.Expiry) < 90*time.Second {
@@ -78,7 +73,7 @@ func Access(ctx context.Context, id, owner, base string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if err = a.Save(id); err != nil {
+		if err = v.Save(id, a); err != nil {
 			return "", err
 		}
 	}
@@ -87,16 +82,16 @@ func Access(ctx context.Context, id, owner, base string) (string, error) {
 
 type Login struct{ State, nonce, verifier, redirect string }
 
-func Start(redirect string, a Account) (Login, string, error) {
+func (v Vault) Start(redirect string, a Account) (Login, string, error) {
 	lock.Lock()
 	defer lock.Unlock()
-	host, err := keyring.Get(service, "host")
+	host, err := v.read("host")
 	if errors.Is(err, keyring.ErrNotFound) {
 		host = uuid.New().URN()
-		err = keyring.Set(service, "host", host)
+		err = v.write("host", host)
 	}
 	if err != nil {
-		return Login{}, "", errors.New("系统钥匙串不可用")
+		return Login{}, "", errors.New("订阅凭据存储不可用")
 	}
 	l := Login{uuid.NewString(), uuid.NewString(), oauth2.GenerateVerifier(), redirect}
 	q := url.Values{"ext_agent_host_id": {host}, "response_type": {"code"}, "redirect_uri": {redirect}, "resource": {resource}, "scope": {"openid profile email offline_access resource.invoke " + direct}, "state": {l.State}, "nonce": {l.nonce}, "code_challenge": {oauth2.S256ChallengeFromVerifier(l.verifier)}, "code_challenge_method": {"S256"}}

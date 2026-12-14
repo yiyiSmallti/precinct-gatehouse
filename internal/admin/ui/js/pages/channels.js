@@ -477,7 +477,7 @@ export function renderChannels(container) {
                 (rt?.models || []).forEach((m) => { healthByModel[m.name] = m.healthy; });
 
                 const keyPill = p.subscription
-                  ? el('span', { className: 'pill nowrap', title: p.owner }, 'ChatGPT OAuth')
+                  ? el('div', null, el('span', { className: 'pill nowrap', title: p.owner }, 'ChatGPT OAuth'), p.owner?.startsWith('org:') ? el('div', { className: 'muted wrap-any' }, p.owner, p.review_login ? ' · 审查 ' + p.review_login : '') : null)
                   : p.key_ref?.startsWith('db:')
                   ? el('span', { className: `pill nowrap ${p.has_key ? 'pill-ok' : 'pill-warn'}` }, p.has_key ? '数据库密钥' : '数据库密钥缺失')
                   : p.key_ref
