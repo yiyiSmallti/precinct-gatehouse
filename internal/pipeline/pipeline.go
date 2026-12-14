@@ -42,7 +42,6 @@ import (
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/provider"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/redact"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/route"
-	"github.com/yiyiSmallti/precinct-gatehouse/internal/subscription"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/tiered"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/token"
 	sdk "github.com/yiyiSmallti/precinct-gatehouse/plugin"
@@ -149,7 +148,6 @@ type principal struct {
 }
 
 type reqState struct {
-	reviewOwner   string
 	id            string
 	start         time.Time
 	snap          *live.Snapshot
@@ -294,9 +292,6 @@ func (p *Pipeline) handle(ctx context.Context, st *reqState, r *http.Request) er
 		return oai.Errorf(http.StatusUnauthorized, "missing_token", "missing gateway token (Authorization: Bearer <token>)")
 	}
 	if p.Policy != nil {
-		if strings.HasPrefix(tok, subscription.ReviewPrefix) {
-			return p.handleReview(ctx, st, r, tok)
-		}
 		if strings.HasPrefix(tok, "sk-") {
 			return oai.Errorf(http.StatusUnauthorized, "invalid_token", "api keys are not supported in org mode")
 		}
@@ -645,9 +640,6 @@ func (p *Pipeline) serve(ctx context.Context, st *reqState, r *http.Request, req
 	owner := "key:" + st.claims.ID
 	if st.org != nil {
 		owner = st.claims.ID
-	}
-	if st.reviewOwner != "" {
-		owner = st.reviewOwner
 	}
 	if channel != "" {
 		if !canUseDevice(st.org, dataClass) {

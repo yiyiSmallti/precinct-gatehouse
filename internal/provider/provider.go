@@ -73,19 +73,19 @@ type Registry struct {
 
 // Provider is one upstream.
 type Provider struct {
-	Owner, Subscription, ReviewLogin string
-	vault                            subscription.Vault
-	Name                             string
-	BaseURL                          string
-	Target                           string
-	Models                           []string
-	Pricing                          map[string]config.Pricing
-	SystemPrompt                     string
-	ExtraBody                        map[string]any
-	SSEKeepaliveSec                  int
-	key                              string
-	client                           *http.Client
-	plug                             func(ctx context.Context, body []byte) (*http.Response, error)
+	Owner, Subscription string
+	vault               subscription.Vault
+	Name                string
+	BaseURL             string
+	Target              string
+	Models              []string
+	Pricing             map[string]config.Pricing
+	SystemPrompt        string
+	ExtraBody           map[string]any
+	SSEKeepaliveSec     int
+	key                 string
+	client              *http.Client
+	plug                func(ctx context.Context, body []byte) (*http.Response, error)
 }
 
 // SetPlugin routes a provider's calls to a provider plugin.
@@ -116,7 +116,7 @@ func NewRegistry(cfg *config.Config, resolve func(ref string) (string, error)) (
 			sseKeepaliveSec = pc.Tiered.SSEKeepaliveSec
 		}
 		r.byName[pc.Name] = &Provider{
-			ReviewLogin: pc.ReviewLogin, Owner: pc.Owner, Subscription: pc.Subscription, Name: pc.Name, BaseURL: baseURL, Target: pc.Target, Models: pc.Models, Pricing: pc.Pricing,
+			Owner: pc.Owner, Subscription: pc.Subscription, Name: pc.Name, BaseURL: baseURL, Target: pc.Target, Models: pc.Models, Pricing: pc.Pricing,
 			SystemPrompt: pc.SystemPrompt, ExtraBody: pc.ExtraBody, SSEKeepaliveSec: sseKeepaliveSec, key: key,
 			client: &http.Client{
 				Transport: upstreamTransport,
@@ -206,11 +206,11 @@ func (p *Provider) Chat(ctx context.Context, body []byte) (*http.Response, error
 	auth := subscription.Auth{Token: p.key}
 	gpt := false
 	if p.Subscription != "" {
-		if p.Owner == "" || ctx.Value(callerKey{}) != p.Owner || p.Target != "external" || p.plug != nil {
+		if p.Owner != "" && ctx.Value(callerKey{}) != p.Owner || p.Target != "external" || p.plug != nil {
 			return nil, &UpstreamError{Status: 403}
 		}
 		var err error
-		auth, err = p.vault.Access(ctx, p.Subscription, p.Owner, p.BaseURL, p.ReviewLogin)
+		auth, err = p.vault.Access(ctx, p.Subscription, p.Owner, p.BaseURL)
 		if err != nil {
 			return nil, &UpstreamError{Status: 403, Err: err}
 		}
