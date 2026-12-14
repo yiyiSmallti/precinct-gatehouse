@@ -38,6 +38,7 @@ func TestSubscriptionBaseByMode(t *testing.T) {
 		{"org direct", "org", "https://api.openai.com/v1", "org:t/u", true},
 		{"org codex", "org", "https://chatgpt.com/backend-api/codex", "org:t/u", false},
 		{"org unbound", "org", "https://api.openai.com/v1", "", true},
+		{"personal unbound", "personal", "https://chatgpt.com/backend-api/codex", "", false},
 	} {
 		_, err := Parse([]byte(cfg(tc.mode, tc.base, tc.owner)), "gatehouse.yml")
 		if tc.ok && err != nil {
