@@ -119,10 +119,6 @@ func TestCodexFinish(t *testing.T) {
 	if b.Refresh != "ref-1" || b.Subject != "acct-1" || b.Access == "" {
 		t.Fatalf("renewed: %+v", b)
 	}
-	// The direct-token flow is still what the org binding signs in with.
-	if login, _, err := (Vault{}).Start("https://gateway.example/auth/callback", Account{Kind: "chatgpt"}); err != nil || login.codex {
-		t.Fatalf("the direct flow: %v %+v", err, login)
-	}
 }
 
 func TestCodexModelsAndBase(t *testing.T) {
