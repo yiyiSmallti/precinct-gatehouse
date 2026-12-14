@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/config"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/keystore"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/subscription"
@@ -201,26 +203,26 @@ func (e *UpstreamError) Unwrap() error { return e.Err }
 // Chat posts body to <base_url>/chat/completions. On success the caller owns
 // resp.Body. Any non-2xx is returned as *UpstreamError with the body read.
 func (p *Provider) Chat(ctx context.Context, body []byte) (*http.Response, error) {
-	key := p.key
+	auth := subscription.Auth{Token: p.key}
 	gpt := false
 	if p.Subscription != "" {
 		if p.Owner == "" || ctx.Value(callerKey{}) != p.Owner || p.Target != "external" || p.plug != nil {
 			return nil, &UpstreamError{Status: 403}
 		}
 		var err error
-		key, err = p.vault.Access(ctx, p.Subscription, p.Owner, p.BaseURL, p.ReviewLogin)
+		auth, err = p.vault.Access(ctx, p.Subscription, p.Owner, p.BaseURL, p.ReviewLogin)
 		if err != nil {
 			return nil, &UpstreamError{Status: 403, Err: err}
 		}
-		gpt = p.BaseURL == subscription.Base("chatgpt")
+		gpt = subscription.IsPlanBase(p.BaseURL)
 	}
 	if p.plug != nil {
 		return p.plug(ctx, body)
 	}
-	return p.sendChat(ctx, body, key, gpt)
+	return p.sendChat(ctx, body, auth, gpt)
 }
 
-func (p *Provider) sendChat(ctx context.Context, body []byte, key string, gpt bool) (*http.Response, error) {
+func (p *Provider) sendChat(ctx context.Context, body []byte, auth subscription.Auth, gpt bool) (*http.Response, error) {
 	endpoint := p.BaseURL + "/chat/completions"
 	if p.Subscription != "" {
 		var data map[string]json.RawMessage
@@ -247,8 +249,18 @@ func (p *Provider) sendChat(ctx context.Context, body []byte, key string, gpt bo
 			req.Header.Set("X-Opencode-Session", id)
 		}
 	}
-	if key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
+	if auth.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+auth.Token)
+	}
+	if gpt && auth.AccountID != "" {
+		// chatgpt.com's Codex backend, as the Codex CLI calls it.
+		session := uuid.NewString()
+		req.Header.Set("chatgpt-account-id", auth.AccountID)
+		req.Header.Set("OpenAI-Beta", "responses=experimental")
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("originator", "gatehouse")
+		req.Header.Set("session-id", session)
+		req.Header.Set("x-client-request-id", session)
 	}
 	if noComp, compCtrl := compressHeadersFromContext(ctx); noComp != "" || compCtrl != "" {
 		if noComp != "" {
@@ -282,7 +294,7 @@ func Device(call func(context.Context, []byte) (*http.Response, error)) *Provide
 func ProbePlan(ctx context.Context, a subscription.Account, model string) error {
 	p := Provider{BaseURL: subscription.Base(a.Kind), client: &http.Client{Timeout: 45 * time.Second, Transport: upstreamTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	payload, _ := json.Marshal(wireMap{"model": model, "messages": []any{wireMap{"role": "user", "content": "Reply only OK."}}, "max_tokens": 16})
-	r, err := p.sendChat(ctx, payload, a.Access, a.Kind == "chatgpt")
+	r, err := p.sendChat(ctx, payload, subscription.Auth{Token: a.Access, AccountID: a.Subject}, subscription.IsPlanBase(subscription.Base(a.Kind)))
 	if err != nil {
 		return err
 	}

@@ -109,7 +109,7 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 			return
 		}
 	}
-	if action == "start" && q.Kind != "" && q.Kind != "chatgpt" {
+	if action == "start" && q.Kind != "" && q.Kind != "chatgpt" && q.Kind != subscription.CodexKind {
 		fail("不支持的登录类型")
 		return
 	}
@@ -137,26 +137,44 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 			return
 		}
 		a := subscription.Account{Kind: "chatgpt"}
+		if !org {
+			// The personal gateway signs in the Codex CLI's way; the org
+			// binding keeps the direct-token flow, whose redirect is the
+			// console's own address.
+			a.Kind = subscription.CodexKind
+		}
 		if q.Previous != "" {
 			var err error
 			a, err = vault.Load(q.Previous)
-			if err != nil || a.Kind != "chatgpt" || org && a.Owner != q.Owner {
+			if err != nil || a.Kind != "chatgpt" && a.Kind != subscription.CodexKind || org && a.Owner != q.Owner || !org && a.Kind != subscription.CodexKind {
 				fail("原账户不可用")
 				return
 			}
 		}
 		addr := r.Host
+		redirect := "http://" + addr + "/auth/callback"
 		var ln net.Listener
 		var err error
-		if !org {
+		if a.Kind == subscription.CodexKind {
+			// The Codex client allows one callback only: the Codex CLI's
+			// address on 1455, which this gateway must hold for the sign-in.
+			ln, err = net.Listen("tcp4", "127.0.0.1:1455")
+			if err != nil {
+				fail("本机 1455 端口被占用（Codex CLI 或 magpie 正在登录？），请稍后再试")
+				return
+			}
+			addr = ln.Addr().String()
+			redirect = subscription.Callback
+		} else if !org {
 			ln, err = net.Listen("tcp4", "127.0.0.1:0")
 			if err != nil {
 				fail("无法启动本机授权回调")
 				return
 			}
 			addr = ln.Addr().String()
+			redirect = "http://" + addr + "/auth/callback"
 		}
-		login, link, err := vault.Start("http://"+addr+"/auth/callback", a)
+		login, link, err := vault.Start(redirect, a)
 		if err != nil {
 			if ln != nil {
 				ln.Close()
@@ -169,7 +187,7 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 		callback := func(out http.ResponseWriter, cb *http.Request) {
 			out.Header().Set("Cache-Control", "no-store")
 			out.Header().Set("Referrer-Policy", "no-referrer")
-			if cb.Host != addr || cb.URL.Query().Get("state") != login.State {
+			if (cb.Host != addr && !(a.Kind == subscription.CodexKind && cb.Host == "localhost:1455")) || cb.URL.Query().Get("state") != login.State {
 				http.Error(out, "Invalid callback", 400)
 				return
 			}
@@ -264,7 +282,7 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 			return
 		}
 	}
-	if f == nil || len(f.models) == 0 || q.Previous != f.previous || q.Kind != f.account.Kind {
+	if f == nil || len(f.models) == 0 || q.Previous != f.previous || q.Kind != f.account.Kind && !(q.Kind == "chatgpt" && f.account.Kind == subscription.CodexKind) {
 		fail("请先完成对应账户登录")
 		return
 	}
