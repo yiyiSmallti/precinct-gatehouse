@@ -228,3 +228,44 @@ func TestZCodeEnvelopeCode(t *testing.T) {
 		t.Fatalf("refused envelope: %v", err)
 	}
 }
+
+// 3.18's own user_info writes ids as numbers: the sign-in still finishes, and
+// the account is named by them (user_id first, as the field order says).
+func TestZCodePollNumericIDs(t *testing.T) {
+	z := &zcodetest.Server{
+		Polls: []map[string]any{
+			zcodetest.Ready("sess-1", map[string]any{"access_token": "tok-bm"}, map[string]any{"id": 123456, "user_id": 42, "username": "someone"}),
+		},
+		Info:   map[string]any{"organizations": []any{zcodetest.Org("org1", "默认机构", zcodetest.Project("p1", "默认项目", 1))}},
+		Keys:   []any{zcodetest.Key(zcodeKeyName, "id1")},
+		Secret: "sec1",
+		Subs:   []any{zcodetest.Valid("GLM Coding Pro")},
+	}
+	srv := z.Start(t)
+	pointStandInAt(t, srv)
+	auth, err := zcodeFlowFor(t, srv, "zai_cn").Poll(context.Background())
+	if err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+	if auth.Key != "id1.sec1" || auth.Email != "42" {
+		t.Fatalf("auth: %+v", auth)
+	}
+}
+
+// A 2xx reply this client cannot read ends the sign-in at once: retrying
+// would only wait out the deadline.
+func TestZCodePollShapeStops(t *testing.T) {
+	z := &zcodetest.Server{Polls: []map[string]any{
+		zcodetest.Ready("sess-1", map[string]any{"access_token": 123}, nil),
+	}}
+	srv := z.Start(t)
+	pointStandInAt(t, srv)
+	start := time.Now()
+	_, err := zcodeFlowFor(t, srv, "zai_cn").Poll(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "应答格式不认识") {
+		t.Fatalf("err: %v", err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatalf("the shape error waited %v", time.Since(start))
+	}
+}
