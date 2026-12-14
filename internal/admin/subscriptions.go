@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"slices"
@@ -103,7 +102,7 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 			fail("请选择 ZCode 登录入口")
 			return
 		}
-		flow, err := subscription.ZCodeStart(r.Context(), nil, q.Login, "http://"+r.Host+"/zcode/callback")
+		flow, err := subscription.ZCodeStart(r.Context(), nil, q.Login)
 		if err != nil {
 			fail(err.Error())
 			return
@@ -458,18 +457,4 @@ func (s *Server) orgCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	handler.(http.HandlerFunc)(w, r)
-}
-
-// zcodeCallback is the page ZCode's sign-in sends the browser back to: no
-// input, no secrets, only the word that the sign-in finished.
-func (s *Server) zcodeCallback(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, `<!doctype html><meta charset="utf-8"><title>ZCode 登录完成</title>
-<body style="font-family:-apple-system,system-ui,sans-serif;padding:48px;line-height:1.7">
-<h1 style="font-size:18px">ZCode 登录完成</h1>
-<p>可以关闭此页，回到 Gatehouse 管理台确认模型并保存渠道。</p>
-</body>`)
 }
