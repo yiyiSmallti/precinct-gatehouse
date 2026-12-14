@@ -92,10 +92,6 @@ func (s *Server) routes() {
 	})
 	s.mux.HandleFunc("GET /admin/", s.handleStatic())
 
-	// Where ZCode's page sends the browser back after a sign-in: a bare
-	// landing page, since the sign-in itself finishes by polling.
-	s.mux.HandleFunc("GET /zcode/callback", s.zcodeCallback)
-
 	s.mux.HandleFunc("POST /admin/api/login", s.login)
 	s.mux.HandleFunc("GET /admin/api/setup", s.setupStatus)
 	s.mux.HandleFunc("POST /admin/api/setup", s.completeSetup)

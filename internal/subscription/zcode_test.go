@@ -41,7 +41,7 @@ func TestZCodeStartBuildsBrowserURL(t *testing.T) {
 	pointStandInAt(t, srv)
 	ctx := context.Background()
 	for _, login := range ZCodeLogins {
-		f, err := ZCodeStart(ctx, srv.Client(), login.ID, "")
+		f, err := ZCodeStart(ctx, srv.Client(), login.ID)
 		if err != nil {
 			t.Fatalf("%s: %v", login.ID, err)
 		}
@@ -72,18 +72,8 @@ func TestZCodeStartBuildsBrowserURL(t *testing.T) {
 			t.Fatalf("zai_cn: the back does not name itself: %s", back)
 		}
 	}
-	if _, err := ZCodeStart(ctx, srv.Client(), "zai", ""); err == nil {
+	if _, err := ZCodeStart(ctx, srv.Client(), "zai"); err == nil {
 		t.Fatal("the international sign-in is not offered")
-	}
-	// A gateway signs in through its own landing page, not ZCode's deep link.
-	f, err := ZCodeStart(ctx, srv.Client(), "bigmodel", "http://127.0.0.1:18792/zcode/callback")
-	if err != nil {
-		t.Fatal(err)
-	}
-	au, _ := url.Parse(f.URL)
-	back, _ := url.Parse(au.Query().Get("redirect"))
-	if got := back.Query().Get("redirect"); got != "http://127.0.0.1:18792/zcode/callback" {
-		t.Fatalf("the back's redirect is %q", got)
 	}
 }
 
