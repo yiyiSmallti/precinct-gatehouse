@@ -30,11 +30,17 @@ type pendingLogin struct {
 	models        []string
 	message       string
 	used          bool
+	// A ZCode sign-in: the entry it used, the flow polling in the worker,
+	// and the GLM Coding Plan key it minted.
+	zlogin      string
+	zkey        string
+	flowZ       *subscription.ZCodeFlow
+	plan, email string
 }
 type planRequest struct {
-	Kind, Name, Previous, Owner, ID, Hash string
-	Review                                string
-	Models                                []string
+	Kind, Name, Previous, Owner, ID, Hash, Login string
+	Review                                       string
+	Models                                       []string
 }
 
 func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ string) {
@@ -109,8 +115,49 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 			return
 		}
 	}
-	if action == "start" && q.Kind != "" && q.Kind != "chatgpt" && q.Kind != subscription.CodexKind {
+	if action == "start" && q.Kind != "" && q.Kind != "chatgpt" && q.Kind != subscription.CodexKind && q.Kind != "zcode" {
 		fail("不支持的登录类型")
+		return
+	}
+	if action == "start" && q.Kind == "zcode" {
+		if q.Login != "zai_cn" && q.Login != "bigmodel" {
+			fail("请选择 ZCode 登录入口")
+			return
+		}
+		flow, err := subscription.ZCodeStart(r.Context(), nil, q.Login)
+		if err != nil {
+			fail(err.Error())
+			return
+		}
+		id := uuid.NewString()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		f = &pendingLogin{session: session, zlogin: q.Login}
+		f.close = func() { cancel() }
+		f.flowZ = flow
+		s.logins.Store(id, f)
+		go func() {
+			auth, err := flow.Poll(ctx)
+			f.mu.Lock()
+			if err != nil {
+				f.message = err.Error()
+				f.mu.Unlock()
+				return
+			}
+			f.zkey = auth.Key
+			f.plan = auth.Plan
+			f.email = auth.Email
+			f.mu.Unlock()
+			models, merr := subscription.ZCodeModels(ctx, auth.Key)
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if merr != nil {
+				f.message = merr.Error()
+				return
+			}
+			f.models = models
+		}()
+		go func() { <-ctx.Done(); s.logins.Delete(id) }()
+		writeJSON(w, 200, map[string]string{"id": id, "url": flow.URL})
 		return
 	}
 	if action == "start" {
@@ -258,6 +305,27 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 		fail("请检查渠道名称和配置版本")
 		return
 	}
+	if action == "save" && q.Kind == "zcode" {
+		if f == nil || f.zkey == "" || len(f.models) == 0 || len(q.Models) == 0 {
+			fail("请先完成 ZCode 登录并选择模型")
+			return
+		}
+		for _, m := range q.Models {
+			if !slices.Contains(f.models, m) {
+				fail("账户未提供该模型")
+				return
+			}
+		}
+		if err := provider.ProbePlanZCode(r.Context(), f.zkey, q.Models[0]); err != nil {
+			fail("模型验证失败，请检查授权、额度和模型")
+			return
+		}
+		if !s.applyZCode(w, q, f.zkey) {
+			return
+		}
+		s.logins.Delete(q.ID)
+		return
+	}
 	if action == "unlink" && q.Previous != "" {
 		s.applyPlan(w, q, nil)
 		return
@@ -316,6 +384,46 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 		f.close()
 		s.logins.Delete(q.ID)
 	}
+}
+
+// applyZCode stores a ZCode sign-in's GLM Coding Plan channel: the plan key
+// in the settings store, the provider pointing at it. The key rides the same
+// store a channel key typed into the console uses (db:<name>).
+func (s *Server) applyZCode(w http.ResponseWriter, q planRequest, key string) bool {
+	res, err := s.deps.Live.ApplySerialized("web:providers", q.Hash, func(prev *live.Snapshot) ([]byte, func(), error) {
+		raw := prev.Cfg.RawCopy()
+		for _, p := range raw.Providers {
+			if p.Name == q.Name {
+				return nil, nil, errors.New("渠道名称已存在")
+			}
+		}
+		prevVal, prevErr := getSetting(s.deps.DB, "provider_key:"+q.Name)
+		if err := setSetting(s.deps.DB, "provider_key:"+q.Name, key); err != nil {
+			return nil, nil, err
+		}
+		rollback := func() {
+			if prevErr == nil {
+				_ = setSetting(s.deps.DB, "provider_key:"+q.Name, prevVal)
+			} else {
+				_, _ = s.deps.DB.Exec(`DELETE FROM settings WHERE k=?`, "provider_key:"+q.Name)
+			}
+		}
+		raw.Providers = append(raw.Providers, config.Provider{
+			Name: q.Name, BaseURL: subscription.ZCodeBase, KeyRef: "db:" + q.Name, Target: "external", Models: q.Models,
+		})
+		b, err := config.MarshalRaw(raw)
+		if err != nil {
+			rollback()
+			return nil, nil, err
+		}
+		return b, rollback, nil
+	})
+	if err != nil {
+		s.writeApplyErr(w, err)
+		return false
+	}
+	s.writeApplyOK(w, res)
+	return true
 }
 
 func (s *Server) applyPlan(w http.ResponseWriter, q planRequest, a *subscription.Account) bool {

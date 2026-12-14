@@ -285,6 +285,25 @@ func (p *Provider) sendChat(ctx context.Context, body []byte, auth subscription.
 	return resp, nil
 }
 
+// ProbePlanZCode validates a ZCode sign-in's GLM Coding Plan key before the
+// channel is saved.
+func ProbePlanZCode(ctx context.Context, key, model string) error {
+	p := Provider{BaseURL: subscription.ZCodeBase, client: &http.Client{Timeout: 45 * time.Second, Transport: upstreamTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	payload, _ := json.Marshal(wireMap{"model": model, "messages": []any{wireMap{"role": "user", "content": "Reply only OK."}}, "max_tokens": 16})
+	r, err := p.sendChat(ctx, payload, subscription.Auth{Token: key}, false)
+	if err != nil {
+		return err
+	}
+	defer r.Body.Close()
+	var result struct {
+		Choices []struct{ Message *struct{ Content string } }
+	}
+	if json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&result) != nil || len(result.Choices) == 0 || result.Choices[0].Message == nil || result.Choices[0].Message.Content == "" {
+		return errors.New("模型没有返回有效文本")
+	}
+	return nil
+}
+
 // Device sends the buffered, already masked completion through the active device.
 func Device(call func(context.Context, []byte) (*http.Response, error)) *Provider {
 	return &Provider{Name: "alcove-device", Target: "byo_api", plug: call}
