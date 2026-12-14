@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"slices"
@@ -21,15 +22,15 @@ import (
 )
 
 type pendingLogin struct {
-	mu            sync.Mutex
-	session       [32]byte
-	previous      string
-	close         func()
-	owner, review string
-	account       subscription.Account
-	models        []string
-	message       string
-	used          bool
+	mu       sync.Mutex
+	session  [32]byte
+	previous string
+	close    func()
+	owner    string
+	account  subscription.Account
+	models   []string
+	message  string
+	used     bool
 	// A ZCode sign-in: the entry it used, the flow polling in the worker,
 	// and the GLM Coding Plan key it minted.
 	zlogin      string
@@ -39,7 +40,6 @@ type pendingLogin struct {
 }
 type planRequest struct {
 	Kind, Name, Previous, Owner, ID, Hash, Login string
-	Review                                       string
 	Models                                       []string
 }
 
@@ -58,28 +58,7 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 	vault := subscription.Storage(org, s.deps.DB, s.deps.UserKey)
 	action := r.PathValue("action")
 	if action == "options" {
-		var members []string
-		if org {
-			rows, err := s.deps.DB.Query("SELECT DISTINCT token_id FROM usage WHERE token_id LIKE 'org:%' AND status BETWEEN 200 AND 299 ORDER BY token_id")
-			if err != nil {
-				fail("无法读取成员列表")
-				return
-			}
-			defer rows.Close()
-			for rows.Next() {
-				var id string
-				if rows.Scan(&id) != nil {
-					fail("成员记录不可用")
-					return
-				}
-				members = append(members, id)
-			}
-			if rows.Err() != nil {
-				fail("成员列表不完整")
-				return
-			}
-		}
-		writeJSON(w, 200, map[string]any{"mode": current.Mode, "members": members, "review": subscription.ReviewReady()})
+		writeJSON(w, 200, map[string]any{"mode": current.Mode})
 		return
 	}
 	var f *pendingLogin
@@ -124,7 +103,7 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 			fail("请选择 ZCode 登录入口")
 			return
 		}
-		flow, err := subscription.ZCodeStart(r.Context(), nil, q.Login)
+		flow, err := subscription.ZCodeStart(r.Context(), nil, q.Login, "http://"+r.Host+"/zcode/callback")
 		if err != nil {
 			fail(err.Error())
 			return
@@ -171,17 +150,6 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 				fail("请从 127.0.0.1 的本机转发端口登录")
 				return
 			}
-			if !validOrgOwner(q.Owner) {
-				fail("请指定订阅本人的组织和成员 ID")
-				return
-			}
-			if q.Review != "" && !subscription.ReviewReady() {
-				fail("尚未配置审查 Bot 身份")
-				return
-			}
-		} else if q.Review != "" {
-			fail("个人模式不接受审查服务")
-			return
 		}
 		a := subscription.Account{Kind: "chatgpt"}
 		if !org {
@@ -193,7 +161,7 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 		if q.Previous != "" {
 			var err error
 			a, err = vault.Load(q.Previous)
-			if err != nil || a.Kind != "chatgpt" && a.Kind != subscription.CodexKind || org && a.Owner != q.Owner || !org && a.Kind != subscription.CodexKind {
+			if err != nil || a.Kind != "chatgpt" && a.Kind != subscription.CodexKind || !org && a.Kind != subscription.CodexKind {
 				fail("原账户不可用")
 				return
 			}
@@ -230,7 +198,7 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 			return
 		}
 		id := uuid.NewString()
-		f = &pendingLogin{session: session, previous: q.Previous, owner: q.Owner, review: q.Review}
+		f = &pendingLogin{session: session, previous: q.Previous, owner: q.Owner}
 		callback := func(out http.ResponseWriter, cb *http.Request) {
 			out.Header().Set("Cache-Control", "no-store")
 			out.Header().Set("Referrer-Policy", "no-referrer")
@@ -335,8 +303,8 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 		return
 	}
 	if org {
-		if f == nil || q.Owner != f.owner || q.Review != f.review || !validOrgOwner(q.Owner) {
-			fail("订阅归属或审查身份已变更，请重新授权")
+		if f == nil || org && q.Owner != f.owner {
+			fail("授权已变更，请重新登录")
 			return
 		}
 	} else {
@@ -362,7 +330,6 @@ func (s *Server) subscriptionAction(w http.ResponseWriter, r *http.Request, _ st
 	}
 	a := f.account
 	a.Owner = q.Owner
-	a.Review = q.Review
 	if q.Hash != current.Hash() {
 		fail("配置已变更，请刷新")
 		return
@@ -450,13 +417,12 @@ func (s *Server) applyPlan(w http.ResponseWriter, q planRequest, a *subscription
 			b, e := config.MarshalRaw(raw)
 			return b, nil, e
 		}
-		p := config.Provider{ReviewLogin: q.Review, Name: q.Name, Owner: a.Owner, Subscription: id, BaseURL: subscription.Base(a.Kind), Target: "external", Models: q.Models}
+		p := config.Provider{Name: q.Name, Owner: a.Owner, Subscription: id, BaseURL: subscription.Base(a.Kind), Target: "external", Models: q.Models}
 		if idx < 0 {
 			raw.Providers = append(raw.Providers, p)
 		} else {
 			raw.Providers[idx].Subscription = id
 			raw.Providers[idx].Models = q.Models
-			raw.Providers[idx].ReviewLogin = q.Review
 		}
 		b, e := config.MarshalRaw(raw)
 		if e != nil {
@@ -492,4 +458,18 @@ func (s *Server) orgCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	handler.(http.HandlerFunc)(w, r)
+}
+
+// zcodeCallback is the page ZCode's sign-in sends the browser back to: no
+// input, no secrets, only the word that the sign-in finished.
+func (s *Server) zcodeCallback(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, `<!doctype html><meta charset="utf-8"><title>ZCode 登录完成</title>
+<body style="font-family:-apple-system,system-ui,sans-serif;padding:48px;line-height:1.7">
+<h1 style="font-size:18px">ZCode 登录完成</h1>
+<p>可以关闭此页，回到 Gatehouse 管理台确认模型并保存渠道。</p>
+</body>`)
 }

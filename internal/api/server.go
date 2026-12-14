@@ -531,33 +531,6 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	var claims token.Claims
 	var orgPC *policy.Context
 	if pol := s.Pipeline.Policy; pol != nil {
-		if strings.HasPrefix(tok, subscription.ReviewPrefix) {
-			if subscription.ReviewCatalog(tok) {
-				data := []map[string]string{}
-				for _, pr := range snap.Cfg.Providers {
-					if pr.Subscription != "" && pr.ReviewLogin != "" && len(pr.Models) > 0 {
-						data = append(data, map[string]string{"login": pr.ReviewLogin, "id": pr.Name + "/" + pr.Models[0]})
-					}
-				}
-				w.Header().Set("Content-Type", "application/json")
-				w.Header().Set("Cache-Control", "no-store")
-				w.Write(oai.Encode(map[string]any{"data": data}))
-				return
-			}
-			login := subscription.VerifyReview(tok)
-			if login == "" {
-				oai.WriteError(w, oai.Errorf(401, "invalid_review_identity", "invalid review identity"))
-				return
-			}
-			data := []map[string]string{}
-			if ref, _ := pipeline.ReviewModel(snap.Cfg, login); ref != "" {
-				data = append(data, map[string]string{"id": ref, "object": "model"})
-			}
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("Cache-Control", "no-store")
-			w.Write(oai.Encode(map[string]any{"object": "list", "data": data}))
-			return
-		}
 		if strings.HasPrefix(tok, "sk-") {
 			oai.WriteError(w, oai.Errorf(http.StatusUnauthorized, "invalid_token", "api keys are not supported in org mode"))
 			return

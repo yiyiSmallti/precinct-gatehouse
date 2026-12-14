@@ -202,7 +202,6 @@ type Org struct {
 
 // Provider is one OpenAI-compatible upstream, or a provider plugin.
 type Provider struct {
-	ReviewLogin  string `yaml:"review_login,omitempty" json:"review_login,omitempty"`
 	Subscription string `yaml:"subscription,omitempty" json:"subscription,omitempty"`
 	Owner        string `yaml:"owner,omitempty" json:"owner,omitempty"`
 
@@ -660,7 +659,6 @@ func (c *Config) applyDefaults() {
 	}
 }
 
-var reviewLoginRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 var loopbackRe = regexp.MustCompile(`^https?://(127\.\d+\.\d+\.\d+|localhost|\[::1\])(:\d+)?(/|$)`)
 
 // IsLoopbackURL reports whether u points to a loopback host (127.x.x.x, localhost, or [::1]).
@@ -822,7 +820,6 @@ func (c *Config) Validate() []string {
 	case c.Mode != "org" && policies > 0:
 		add("plugins: auth_policy plugins are only used in org mode")
 	}
-	reviewers := map[string]bool{}
 	provs := map[string]*Provider{}
 	for i := range c.Providers {
 		pr := &c.Providers[i]
@@ -852,26 +849,23 @@ func (c *Config) Validate() []string {
 		if pr.Target != "local" && pr.Target != "external" {
 			add("providers.%s.target: must be local or external", pr.Name)
 		}
-		if pr.Subscription != "" || pr.Owner != "" || pr.ReviewLogin != "" {
-			validOwner := strings.HasPrefix(pr.Owner, "key:") && len(pr.Owner) > 4 && pr.ReviewLogin == ""
+		if pr.Subscription != "" || pr.Owner != "" {
+			// A subscription channel may be bound to one subscriber — a key in
+			// personal mode, an organization member in org mode — or to no one:
+			// a channel the organization itself signed in is open to its
+			// members.
+			validOwner := pr.Owner == ""
 			if c.Mode == "org" {
-				validOwner = strings.HasPrefix(pr.Owner, "org:") && strings.Contains(pr.Owner, "/") && len(pr.Owner) > 6
-				if pr.ReviewLogin != "" {
-					if reviewers[pr.ReviewLogin] {
-						add("providers.%s: review login already bound", pr.Name)
-					}
-					reviewers[pr.ReviewLogin] = true
-				}
-				if pr.ReviewLogin != "" && (!reviewLoginRE.MatchString(pr.ReviewLogin) || strings.ToLower(pr.ReviewLogin) != pr.ReviewLogin) {
-					add("providers.%s: invalid review login", pr.Name)
-				}
+				validOwner = validOwner || strings.HasPrefix(pr.Owner, "org:") && strings.Contains(pr.Owner, "/") && len(pr.Owner) > 6
+			} else {
+				validOwner = validOwner || strings.HasPrefix(pr.Owner, "key:") && len(pr.Owner) > 4
 			}
 			// A personal channel signs into the Codex plan (chatgpt.com's
 			// backend); the org binding keeps the direct-token API. Either
 			// mode's own base is the only one its sign-in can serve.
 			validBase := subscriptionBaseOK(pr.BaseURL, c.Mode)
 			if !validOwner || !validBase || pr.Subscription == "" || pr.Target != "external" || pr.Plugin != "" || pr.Tiered != nil || pr.KeyRef != "" || len(pr.Models) == 0 {
-				add("providers.%s: personal subscriptions require an owner, external target and models without plugins or other keys", pr.Name)
+				add("providers.%s: subscriptions require an external target and models without plugins or other keys", pr.Name)
 			}
 		}
 		if pr.KeyRef != "" && !isValidKeyRef(pr.KeyRef) {

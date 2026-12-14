@@ -118,7 +118,7 @@ type ZCodeAuth struct {
 // ZCodeStart opens ZCode's sign-in flow for login: it POSTs cli/init with
 // a Bearer of its own and returns the browser URL to open. Poll waits for
 // the browser to finish it.
-func ZCodeStart(ctx context.Context, client *http.Client, login string) (*ZCodeFlow, error) {
+func ZCodeStart(ctx context.Context, client *http.Client, login, callback string) (*ZCodeFlow, error) {
 	l, ok := ZCodeLoginOf(login)
 	if !ok {
 		return nil, fmt.Errorf("unknown ZCode sign-in %q", login)
@@ -154,7 +154,11 @@ func ZCodeStart(ctx context.Context, client *http.Client, login string) (*ZCodeF
 	// Where Z.ai sends the browser back, as ZCode sets it: BigModel's page
 	// names it redirect, the others redirect_uri, and the China sign-in's
 	// back names itself, so the page sends its code to zai_cn's callback.
-	q := url.Values{"redirect": {"zcode://oauth/callback"}, "app_version": {f.version}}
+	back := callback
+	if back == "" {
+		back = "zcode://oauth/callback"
+	}
+	q := url.Values{"redirect": {back}, "app_version": {f.version}}
 	if l.ID == "zai_cn" {
 		q.Set("provider", l.ID)
 	}
