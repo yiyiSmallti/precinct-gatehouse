@@ -207,6 +207,11 @@ func (f *ZCodeFlow) Poll(ctx context.Context) (*ZCodeAuth, error) {
 			if errors.As(err, &e) && e.Status >= 400 && e.Status < 500 && e.Status != http.StatusRequestTimeout && e.Status != http.StatusTooManyRequests {
 				return nil, fmt.Errorf("ZCode 登录：%w", err)
 			}
+			if errors.Is(err, errZCodeShape) {
+				// The service answered in a shape this client cannot read;
+				// asking again would only wait out the deadline.
+				return nil, fmt.Errorf("ZCode 登录：应答格式不认识（%v），升级后再试", err)
+			}
 			continue // a hiccup: ask again
 		}
 		switch d.Status {
@@ -285,20 +290,50 @@ func (f *ZCodeFlow) signedIn(ctx context.Context, token string, user zcodeUser) 
 	return nil, errors.New("这个账号没有 GLM Coding Plan（自己或团队的），请先在 bigmodel.cn/glm-coding 订阅，或手动粘贴一个已有的 key")
 }
 
+// errZCodeShape marks a 2xx reply this client cannot read: a protocol
+// difference, not a network hiccup.
+var errZCodeShape = errors.New("unexpected reply shape")
+
 // zcodeUser is who the poll says signed in.
 type zcodeUser struct {
-	Email       string `json:"email"`
-	Name        string `json:"name"`
-	UserID      string `json:"user_id"`
-	DisplayName string `json:"displayName"`
-	Username    string `json:"username"`
-	ID          string `json:"id"`
+	Email       string  `json:"email"`
+	Name        string  `json:"name"`
+	UserID      zcodeID `json:"user_id"`
+	DisplayName string  `json:"displayName"`
+	Username    string  `json:"username"`
+	ID          zcodeID `json:"id"`
 }
+
+// zcodeID is an identifier the service writes as a string or a number.
+type zcodeID string
+
+func (id *zcodeID) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	switch {
+	case len(b) == 0 || bytes.Equal(b, []byte("null")):
+		*id = ""
+	case b[0] == '"':
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+		*id = zcodeID(s)
+	default:
+		var n json.Number
+		if err := json.Unmarshal(b, &n); err != nil {
+			return err
+		}
+		*id = zcodeID(n.String())
+	}
+	return nil
+}
+
+func (id zcodeID) String() string { return string(id) }
 
 // who names the account: email first, then the names the sites give; 3.18's
 // own user_info keeps id/username/displayName alone.
 func (u zcodeUser) who() string {
-	return firstStr(strings.TrimSuffix(strings.TrimSpace(u.Email), "@phone.local"), u.Name, u.UserID, u.DisplayName, u.Username, u.ID, "ZCode")
+	return firstStr(strings.TrimSuffix(strings.TrimSpace(u.Email), "@phone.local"), u.Name, u.UserID.String(), u.DisplayName, u.Username, u.ID.String(), "ZCode")
 }
 
 func firstStr(ss ...string) string {
@@ -607,7 +642,7 @@ func (f *ZCodeFlow) call(ctx context.Context, method, rawURL, auth string, body 
 	}
 	if out != nil && len(env.Data) > 0 && !bytes.Equal(bytes.TrimSpace(env.Data), []byte("null")) {
 		if err := json.Unmarshal(env.Data, out); err != nil {
-			return fmt.Errorf("read reply: %w", err)
+			return fmt.Errorf("%w: %v", errZCodeShape, err)
 		}
 	}
 	return nil
