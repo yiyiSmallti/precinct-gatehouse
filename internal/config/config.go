@@ -529,6 +529,18 @@ func Load(path string) (*Config, error) {
 
 // Parse decodes raw YAML bytes, preserves the un-defaulted raw copy, applies
 // defaults, and validates the configuration.
+// subscriptionBaseOK reports whether a subscription channel's upstream suits
+// the mode: a personal gateway signs into the Codex plan's backend (channels
+// bound before it keep the direct-token API), and an organization's member
+// binding keeps the direct API — the Codex client allows only its own local
+// callback, so it cannot serve an org sign-in.
+func subscriptionBaseOK(base, mode string) bool {
+	if base == "https://api.openai.com/v1" {
+		return true
+	}
+	return mode != "org" && base == "https://chatgpt.com/backend-api/codex"
+}
+
 func Parse(data []byte, path string) (*Config, error) {
 	var c Config
 	dec := yaml.NewDecoder(bytes.NewReader(data))
@@ -854,7 +866,11 @@ func (c *Config) Validate() []string {
 					add("providers.%s: invalid review login", pr.Name)
 				}
 			}
-			if !validOwner || pr.BaseURL != "https://api.openai.com/v1" || pr.Subscription == "" || pr.Target != "external" || pr.Plugin != "" || pr.Tiered != nil || pr.KeyRef != "" || len(pr.Models) == 0 {
+			// A personal channel signs into the Codex plan (chatgpt.com's
+			// backend); the org binding keeps the direct-token API. Either
+			// mode's own base is the only one its sign-in can serve.
+			validBase := subscriptionBaseOK(pr.BaseURL, c.Mode)
+			if !validOwner || !validBase || pr.Subscription == "" || pr.Target != "external" || pr.Plugin != "" || pr.Tiered != nil || pr.KeyRef != "" || len(pr.Models) == 0 {
 				add("providers.%s: personal subscriptions require an owner, external target and models without plugins or other keys", pr.Name)
 			}
 		}
