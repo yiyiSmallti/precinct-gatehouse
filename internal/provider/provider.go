@@ -7,15 +7,19 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/config"
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/keystore"
+	"github.com/yiyiSmallti/precinct-gatehouse/internal/subscription"
 )
 
 // Cooldown is how long a failed model is skipped by order groups.
@@ -67,17 +71,18 @@ type Registry struct {
 
 // Provider is one upstream.
 type Provider struct {
-	Name            string
-	BaseURL         string
-	Target          string
-	Models          []string
-	Pricing         map[string]config.Pricing
-	SystemPrompt    string
-	ExtraBody       map[string]any
-	SSEKeepaliveSec int
-	key             string
-	client          *http.Client
-	plug            func(ctx context.Context, body []byte) (*http.Response, error)
+	Owner, Subscription string
+	Name                string
+	BaseURL             string
+	Target              string
+	Models              []string
+	Pricing             map[string]config.Pricing
+	SystemPrompt        string
+	ExtraBody           map[string]any
+	SSEKeepaliveSec     int
+	key                 string
+	client              *http.Client
+	plug                func(ctx context.Context, body []byte) (*http.Response, error)
 }
 
 // SetPlugin routes a provider's calls to a provider plugin.
@@ -108,7 +113,7 @@ func NewRegistry(cfg *config.Config, resolve func(ref string) (string, error)) (
 			sseKeepaliveSec = pc.Tiered.SSEKeepaliveSec
 		}
 		r.byName[pc.Name] = &Provider{
-			Name: pc.Name, BaseURL: baseURL, Target: pc.Target, Models: pc.Models, Pricing: pc.Pricing,
+			Owner: pc.Owner, Subscription: pc.Subscription, Name: pc.Name, BaseURL: baseURL, Target: pc.Target, Models: pc.Models, Pricing: pc.Pricing,
 			SystemPrompt: pc.SystemPrompt, ExtraBody: pc.ExtraBody, SSEKeepaliveSec: sseKeepaliveSec, key: key,
 			client: &http.Client{
 				Transport: upstreamTransport,
@@ -195,10 +200,43 @@ func (e *UpstreamError) Unwrap() error { return e.Err }
 // Chat posts body to <base_url>/chat/completions. On success the caller owns
 // resp.Body. Any non-2xx is returned as *UpstreamError with the body read.
 func (p *Provider) Chat(ctx context.Context, body []byte) (*http.Response, error) {
+	key := p.key
+	gpt := false
+	if p.Subscription != "" {
+		if p.Owner == "" || ctx.Value(callerKey{}) != p.Owner || p.Target != "external" || p.plug != nil {
+			return nil, &UpstreamError{Status: 403}
+		}
+		var err error
+		key, err = subscription.Access(ctx, p.Subscription, p.Owner, p.BaseURL)
+		if err != nil {
+			return nil, &UpstreamError{Status: 403, Err: err}
+		}
+		gpt = p.BaseURL == subscription.Base("chatgpt")
+	}
 	if p.plug != nil {
 		return p.plug(ctx, body)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.BaseURL+"/chat/completions", bytes.NewReader(body))
+	return p.sendChat(ctx, body, key, gpt)
+}
+
+func (p *Provider) sendChat(ctx context.Context, body []byte, key string, gpt bool) (*http.Response, error) {
+	endpoint := p.BaseURL + "/chat/completions"
+	if p.Subscription != "" {
+		var data map[string]json.RawMessage
+		var model string
+		if json.Unmarshal(body, &data) != nil || json.Unmarshal(data["model"], &model) != nil || !slices.Contains(p.Models, model) {
+			return nil, &UpstreamError{Status: 403}
+		}
+	}
+	if gpt {
+		var err error
+		endpoint = p.BaseURL + "/responses"
+		body, err = responsesRequest(body)
+		if err != nil {
+			return nil, &UpstreamError{Status: 400, Err: err}
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, &UpstreamError{Err: err}
 	}
@@ -208,8 +246,8 @@ func (p *Provider) Chat(ctx context.Context, body []byte) (*http.Response, error
 			req.Header.Set("X-Opencode-Session", id)
 		}
 	}
-	if p.key != "" {
-		req.Header.Set("Authorization", "Bearer "+p.key)
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	if noComp, compCtrl := compressHeadersFromContext(ctx); noComp != "" || compCtrl != "" {
 		if noComp != "" {
@@ -228,10 +266,31 @@ func (p *Provider) Chat(ctx context.Context, body []byte) (*http.Response, error
 		resp.Body.Close()
 		return nil, &UpstreamError{Status: resp.StatusCode, Body: b, Header: resp.Header.Clone(), Retryable: resp.StatusCode >= 500 || resp.StatusCode == 429 || resp.StatusCode == 408}
 	}
+	if gpt {
+		return responsesReply(resp)
+	}
 	return resp, nil
 }
 
 // Device sends the buffered, already masked completion through the active device.
 func Device(call func(context.Context, []byte) (*http.Response, error)) *Provider {
 	return &Provider{Name: "alcove-device", Target: "byo_api", plug: call}
+}
+
+// ProbePlan validates the selected model before persisting a new account.
+func ProbePlan(ctx context.Context, a subscription.Account, model string) error {
+	p := Provider{BaseURL: subscription.Base(a.Kind), client: &http.Client{Timeout: 45 * time.Second, Transport: upstreamTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	payload, _ := json.Marshal(wireMap{"model": model, "messages": []any{wireMap{"role": "user", "content": "Reply only OK."}}, "max_tokens": 16})
+	r, err := p.sendChat(ctx, payload, a.Access, a.Kind == "chatgpt")
+	if err != nil {
+		return err
+	}
+	defer r.Body.Close()
+	var result struct {
+		Choices []struct{ Message *struct{ Content string } }
+	}
+	if json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&result) != nil || len(result.Choices) == 0 || result.Choices[0].Message == nil || result.Choices[0].Message.Content == "" {
+		return errors.New("模型没有返回有效文本")
+	}
+	return nil
 }

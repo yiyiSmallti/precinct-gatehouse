@@ -1,3 +1,4 @@
+import { chooseProvider, openPlan, unlinkPlan } from '/admin/js/pages/subscriptions.js';
 import { api } from '/admin/js/api.js';
 import { icon } from '/admin/js/icons.js';
 import {
@@ -449,7 +450,7 @@ export function renderChannels(container) {
         el('button', {
           type: 'button',
           className: 'btn btn-primary',
-          onClick: () => openProviderDrawer(-1),
+          onClick: () => chooseProvider(() => openProviderDrawer(-1), paint),
         }, icon('plus', 14), '添加渠道')
       )
     );
@@ -475,7 +476,9 @@ export function renderChannels(container) {
                 const healthByModel = {};
                 (rt?.models || []).forEach((m) => { healthByModel[m.name] = m.healthy; });
 
-                const keyPill = p.key_ref?.startsWith('db:')
+                const keyPill = p.subscription
+                  ? el('span', { className: 'pill nowrap', title: p.owner }, 'ChatGPT OAuth')
+                  : p.key_ref?.startsWith('db:')
                   ? el('span', { className: `pill nowrap ${p.has_key ? 'pill-ok' : 'pill-warn'}` }, p.has_key ? '数据库密钥' : '数据库密钥缺失')
                   : p.key_ref
                     ? el('span', { className: 'pill mono nowrap' }, p.key_ref)
@@ -537,8 +540,8 @@ export function renderChannels(container) {
                       el('button', {
                         type: 'button',
                         className: 'btn btn-sm',
-                        onClick: () => openProviderDrawer(idx),
-                      }, '编辑'),
+                        onClick: () => p.subscription ? openPlan(paint, p) : openProviderDrawer(idx),
+                      }, p.subscription ? '重新绑定' : '编辑'),
                       el('button', {
                         type: 'button',
                         className: 'btn btn-danger btn-sm',
@@ -552,12 +555,13 @@ export function renderChannels(container) {
                             return;
                           }
                           const ok = await confirmModal({
-                            title: '暂存删除渠道',
-                            message: `确定从草稿中删除渠道 “${p.name}”？点击底部“应用并热重载”后正式生效。`,
-                            confirmText: '从草稿移除',
+                            title: p.subscription ? '解除订阅绑定' : '暂存删除渠道',
+                            message: p.subscription ? `立即删除 “${p.name}” 及本机凭据？厂商端授权请在账户设置中撤销。` : `确定从草稿中删除渠道 “${p.name}”？点击底部“应用并热重载”后正式生效。`,
+                            confirmText: p.subscription ? '解除绑定' : '从草稿移除',
                             danger: true,
                           });
                           if (!ok) return;
+                          if (p.subscription) return unlinkPlan(p, paint);
                           const next = clone(providers);
                           next.splice(idx, 1);
                           store.setDraft('providers', next);

@@ -595,7 +595,7 @@ func (s *Server) testProvider(w http.ResponseWriter, r *http.Request, _ string) 
 		"stream":     false,
 	})
 	start := time.Now()
-	resp, err := prov.Chat(ctx, payload)
+	resp, err := prov.Chat(provider.WithCaller(ctx, prov.Owner), payload)
 	lat := time.Since(start).Milliseconds()
 	if err != nil {
 		status := 0

@@ -631,6 +631,7 @@ func (p *Pipeline) serve(ctx context.Context, st *reqState, r *http.Request, req
 	channel := r.Header.Get(deviceHeader)
 	var dec route.Decision
 	var cands []string
+	owner := "key:" + st.claims.ID
 	if channel != "" {
 		if !canUseDevice(st.org, dataClass) {
 			return oai.Errorf(403, "device_denied", "personal models unavailable for this workspace")
@@ -652,6 +653,17 @@ func (p *Pipeline) serve(ctx context.Context, st *reqState, r *http.Request, req
 			p.meterClassifier(st, dec)
 		}
 		cands = p.orderCandidates(st.snap, dec.Candidates, dataClass)
+		scoped := make([]string, 0, len(cands))
+		for _, ref := range cands {
+			pr, _, ok := st.snap.Reg.Lookup(ref)
+			if ok && (pr.Owner == "" || pr.Owner == owner) {
+				scoped = append(scoped, ref)
+			}
+		}
+		if len(scoped) == 0 && len(cands) > 0 {
+			return oai.Errorf(http.StatusForbidden, "model_not_allowed", "subscription belongs to another caller")
+		}
+		cands = scoped
 		if allowed != nil {
 			var keep []string
 			for _, c := range cands {
@@ -743,6 +755,7 @@ func (p *Pipeline) serve(ctx context.Context, st *reqState, r *http.Request, req
 			r.Header.Get("X-Context-Compress"),
 		)
 		reqCtx = provider.WithSession(reqCtx, st.claims.ID, session)
+		reqCtx = provider.WithCaller(reqCtx, owner)
 		resp, err := p.callProviderWithKeepalive(reqCtx, st, prov, oai.Encode(out), clientStream, upStream)
 		if err != nil {
 			var ue *provider.UpstreamError

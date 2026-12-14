@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/config"
@@ -46,6 +47,7 @@ type Deps struct {
 
 // Server serves the /admin/ Web UI and /admin/api/* JSON API.
 type Server struct {
+	logins   sync.Map
 	deps     Deps
 	auth     *authStore
 	setup    setupState
@@ -75,6 +77,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) routes() {
+	s.mux.HandleFunc("POST /admin/api/subscriptions/{action}", s.guard(s.subscriptionAction))
 	s.mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)

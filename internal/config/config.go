@@ -202,6 +202,9 @@ type Org struct {
 
 // Provider is one OpenAI-compatible upstream, or a provider plugin.
 type Provider struct {
+	Subscription string `yaml:"subscription,omitempty" json:"subscription,omitempty"`
+	Owner        string `yaml:"owner,omitempty" json:"owner,omitempty"`
+
 	Name         string             `yaml:"name,omitempty" json:"name,omitempty"`
 	BaseURL      string             `yaml:"base_url,omitempty" json:"base_url,omitempty"`
 	Plugin       string             `yaml:"plugin,omitempty" json:"plugin,omitempty"`   // name of a provider plugin; replaces base_url
@@ -833,6 +836,11 @@ func (c *Config) Validate() []string {
 		}
 		if pr.Target != "local" && pr.Target != "external" {
 			add("providers.%s.target: must be local or external", pr.Name)
+		}
+		if pr.Subscription != "" || pr.Owner != "" {
+			if c.Mode == "org" || !strings.HasPrefix(pr.Owner, "key:") || len(pr.Owner) == 4 || pr.BaseURL != "https://api.openai.com/v1" || pr.Subscription == "" || pr.Target != "external" || pr.Plugin != "" || pr.Tiered != nil || pr.KeyRef != "" || len(pr.Models) == 0 {
+				add("providers.%s: personal subscriptions require an owner, external target and models without plugins or other keys", pr.Name)
+			}
 		}
 		if pr.KeyRef != "" && !isValidKeyRef(pr.KeyRef) {
 			add("providers.%s.key_ref: must be env:NAME, keychain:NAME, file:PATH or db:NAME", pr.Name)
