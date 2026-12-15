@@ -48,28 +48,19 @@ func TestZCodeStartBuildsBrowserURL(t *testing.T) {
 		if f.URL == "" || f.interval != 2*time.Second {
 			t.Fatalf("%s: URL %q interval %v", login.ID, f.URL, f.interval)
 		}
-		// The back parameter: BigModel's page names it redirect, the China
-		// sign-in's redirect_uri. The back itself names ZCode's callback.
-		param := "redirect_uri"
-		if login.ID == "bigmodel" {
-			param = "redirect"
+		// The browser URL is ZCode's own authorize URL as the flow gave
+		// it: its callback is ZCode's CLI callback, not the desktop app's
+		// sign-in page (whose only redirect is the zcode:// deep link and
+		// would open the person's own ZCode app).
+		if f.URL != "https://auth.z.ai/authorize?client=zcode" {
+			t.Fatalf("%s: the browser URL was rewritten: %s", login.ID, f.URL)
 		}
 		au, err := url.Parse(f.URL)
 		if err != nil {
 			t.Fatalf("%s: %v", login.ID, err)
 		}
-		back, err := url.Parse(au.Query().Get(param))
-		if err != nil || back.Path != "/app/oauth/login" {
-			t.Fatalf("%s: the page's back parameter is wrong: %s", login.ID, f.URL)
-		}
-		if got := back.Query().Get("redirect"); got != "zcode://oauth/callback" {
-			t.Fatalf("%s: the back's redirect is %q", login.ID, got)
-		}
-		if back.Query().Get("app_version") == "" {
-			t.Fatalf("%s: the back names no app_version", login.ID)
-		}
-		if login.ID == "zai_cn" && back.Query().Get("provider") != "zai_cn" {
-			t.Fatalf("zai_cn: the back does not name itself: %s", back)
+		if strings.Contains(au.String(), "zcode://") || strings.Contains(au.String(), "/app/oauth/login") {
+			t.Fatalf("%s: the browser URL opens the desktop app: %s", login.ID, f.URL)
 		}
 	}
 	if _, err := ZCodeStart(ctx, srv.Client(), "zai"); err == nil {
