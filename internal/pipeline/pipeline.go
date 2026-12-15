@@ -1032,32 +1032,39 @@ func (p *Pipeline) relayStream(ctx context.Context, st *reqState, resp *http.Res
 	var usage oai.Usage
 	done := false // saw [DONE] or a finish_reason
 	sawStreamErr := false
+	// A chat client can close as soon as it reads [DONE], before upstream EOF.
+	// A finish_reason alone still permits a trailing usage event. Translators
+	// consume [DONE] internally and produce their own terminal event later.
+	terminalFlushed := false
+	clientClosed := func(err error) (oai.Usage, error) {
+		if !terminalFlushed {
+			return usage, oai.Errorf(StatusClientClosedRequest, CodeClientDisconnected, "%v", err)
+		}
+		if sawStreamErr {
+			return usage, oai.Errorf(http.StatusBadGateway, "upstream_error", "upstream stream error")
+		}
+		return usage, nil
+	}
 
 	for {
 		select {
 		case item, ok := <-evCh:
 			if !ok {
-				if sawStreamErr {
-					return usage, oai.Errorf(http.StatusBadGateway, "upstream_error", "upstream stream error")
-				}
-				if done {
-					return usage, nil
-				}
-				if isClientCanceled(ctx) {
-					return usage, oai.Errorf(StatusClientClosedRequest, CodeClientDisconnected, "%v", ctx.Err())
-				}
-				return usage, oai.Errorf(http.StatusBadGateway, "upstream_stream_interrupted", "stream ended before completion")
+				item.err = io.EOF
 			}
 			if len(item.ev) > 0 {
 				var before int64
 				if hasCounter {
 					before = counter.ClientBytesWritten()
 				}
-				hasContent, wrote := p.flushEvent(st.w, item.ev, clientUsage, &usage, &done, &sawStreamErr)
+				connected := ctx.Err() == nil
+				hasContent, wrote, terminal := p.flushEvent(st.w, item.ev, clientUsage, &usage, &done, &sawStreamErr)
 				if hasContent && st.ttft == 0 {
 					st.ttft = time.Since(st.serviceOrigin())
 				}
-				if fl != nil {
+				if terminal && connected && wrote && item.err == nil && st.protocol == "chat" {
+					terminalFlushed = http.NewResponseController(st.w).Flush() == nil
+				} else if fl != nil {
 					fl.Flush()
 				}
 				clientProgressed := wrote
@@ -1069,6 +1076,9 @@ func (p *Pipeline) relayStream(ctx context.Context, st *reqState, resp *http.Res
 				}
 			}
 			if item.err != nil {
+				if isClientCanceled(ctx) {
+					return clientClosed(item.err)
+				}
 				if errors.Is(item.err, io.EOF) {
 					if sawStreamErr {
 						return usage, oai.Errorf(http.StatusBadGateway, "upstream_error", "upstream stream error")
@@ -1076,13 +1086,7 @@ func (p *Pipeline) relayStream(ctx context.Context, st *reqState, resp *http.Res
 					if done {
 						return usage, nil
 					}
-					if isClientCanceled(ctx) {
-						return usage, oai.Errorf(StatusClientClosedRequest, CodeClientDisconnected, "%v", ctx.Err())
-					}
 					return usage, oai.Errorf(http.StatusBadGateway, "upstream_stream_interrupted", "stream ended before completion")
-				}
-				if isClientCanceled(ctx) {
-					return usage, oai.Errorf(StatusClientClosedRequest, CodeClientDisconnected, "%v", item.err)
 				}
 				// the client already has a partial stream; report the failure so it is metered and audited
 				return usage, oai.Errorf(http.StatusBadGateway, "upstream_stream_interrupted", "%v", item.err)
@@ -1097,15 +1101,14 @@ func (p *Pipeline) relayStream(ctx context.Context, st *reqState, resp *http.Res
 			stopReader()
 			_ = resp.Body.Close()
 			if isClientCanceled(ctx) {
-				return usage, oai.Errorf(StatusClientClosedRequest, CodeClientDisconnected, "%v", ctx.Err())
+				return clientClosed(ctx.Err())
 			}
 			return usage, oai.Errorf(http.StatusBadGateway, "upstream_stream_interrupted", "%v", ctx.Err())
 		}
 	}
 }
 
-func (p *Pipeline) flushEvent(w io.Writer, ev []byte, clientUsage bool, usage *oai.Usage, done *bool, sawStreamErr *bool) (bool, bool) {
-	hasContent := false
+func (p *Pipeline) flushEvent(w io.Writer, ev []byte, clientUsage bool, usage *oai.Usage, done *bool, sawStreamErr *bool) (hasContent, wrote, terminal bool) {
 	for _, l := range bytes.Split(ev, []byte("\n")) {
 		data, ok := bytes.CutPrefix(bytes.TrimSpace(l), []byte("data:"))
 		if !ok {
@@ -1114,6 +1117,7 @@ func (p *Pipeline) flushEvent(w io.Writer, ev []byte, clientUsage bool, usage *o
 		data = bytes.TrimSpace(data)
 		if string(data) == "[DONE]" {
 			*done = true
+			terminal = true
 			continue
 		}
 		if len(data) == 0 || data[0] != '{' {
@@ -1138,13 +1142,13 @@ func (p *Pipeline) flushEvent(w io.Writer, ev []byte, clientUsage bool, usage *o
 		if u, ok := oai.UsageOf(o); ok {
 			*usage = u
 			if ch, _ := o["choices"].([]any); len(ch) == 0 && !clientUsage {
-				return false, false
+				return false, false, false
 			}
 		}
 		hasContent = true
 	}
-	_, _ = w.Write(ev)
-	return hasContent, true
+	n, err := w.Write(ev)
+	return hasContent, err == nil && n == len(ev), terminal
 }
 
 func injectSystemPrompt(req oai.Object, prompt string) {
