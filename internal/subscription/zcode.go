@@ -151,22 +151,12 @@ func ZCodeStart(ctx context.Context, client *http.Client, login string) (*ZCodeF
 	if err != nil || u.Scheme != "https" || u.Host == "" {
 		return nil, errors.New("ZCode 没有给出登录页")
 	}
-	// Where Z.ai sends the browser back, as ZCode sets it: BigModel's page
-	// names it redirect, the others redirect_uri, and the China sign-in's
-	// back names itself, so the page sends its code to zai_cn's callback.
-	// ZCode's page allows this one redirect; the sign-in itself finishes by
-	// polling, and the console reports it there.
-	q := url.Values{"redirect": {"zcode://oauth/callback"}, "app_version": {f.version}}
-	if l.ID == "zai_cn" {
-		q.Set("provider", l.ID)
-	}
-	param := "redirect_uri"
-	if l.ID == "bigmodel" {
-		param = "redirect"
-	}
-	qu := u.Query()
-	qu.Set(param, f.site+"/app/oauth/login?"+q.Encode())
-	u.RawQuery = qu.Encode()
+	// The browser goes back to ZCode's own CLI callback, which exchanges
+	// the code, marks the flow ready and shows "授权成功". Do not send the
+	// browser through ZCode's app sign-in page (/app/oauth/login): it only
+	// allows the zcode://oauth/callback deep link, which opens the ZCode
+	// desktop app on the person's machine and signs that in instead of the
+	// gateway.
 	f.URL = u.String()
 	f.flowID = d.FlowID
 	f.interval = time.Duration(max(d.PollIntervalSec, 1)) * time.Second
