@@ -422,10 +422,18 @@ func (p *Pipeline) handleOrg(ctx context.Context, st *reqState, r *http.Request,
 
 	allowed := p.orgAllowed(st.snap, pc)
 	if pr, model, ok := st.snap.Reg.Lookup(requested); ok && pr.Subscription != "" {
-		if !CanUsePlan(pc, pr.Owner, pc.DataClass) || !contains(pr.Models, model) {
-			return oai.Errorf(403, "model_not_allowed", "subscription not allowed")
+		if pr.Owner == "" {
+			// The organization signed this channel in: it follows the ordinary
+			// model and group policy below, like any other channel.
+			if !contains(pr.Models, model) {
+				return oai.Errorf(403, "model_not_allowed", "subscription not allowed")
+			}
+		} else {
+			if !CanUsePlan(pc, pr.Owner, pc.DataClass) || !contains(pr.Models, model) {
+				return oai.Errorf(403, "model_not_allowed", "subscription not allowed")
+			}
+			allowed[requested] = true
 		}
-		allowed[requested] = true
 	}
 	if channel := r.Header.Get(deviceHeader); channel != "" {
 		if _, e := hex.DecodeString(channel); e != nil || len(channel) != 64 || !canUseDevice(pc, pc.DataClass) {
@@ -1404,11 +1412,12 @@ func (p *Pipeline) callProviderWithKeepalive(ctx context.Context, st *reqState, 
 // itself signed in binds no one: it routes through the ordinary policy like
 // any other channel. All of it needs a workspace that may use external models.
 func planCandidate(org *policy.Context, owner string, subscription bool, requested, ref, class string) bool {
-	if org == nil || !subscription {
+	if org == nil || !subscription || owner == "" {
+		// An ordinary channel, or the organization's own subscription: the
+		// ordinary model and group policy decides, device switch included or
+		// not.
 		return true
 	}
-	if !CanUsePlan(org, owner, class) {
-		return false
-	}
-	return owner == "" || requested == ref
+	// A member's own subscription: only that member, only addressed directly.
+	return CanUsePlan(org, owner, class) && requested == ref
 }

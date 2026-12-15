@@ -601,7 +601,7 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, pc := range cfg.Providers {
 		if pc.Subscription != "" {
-			if orgPC != nil {
+			if orgPC != nil && pc.Owner != "" {
 				if pipeline.CanUsePlan(orgPC, pc.Owner, orgPC.DataClass) {
 					for _, m := range pc.Models {
 						addID(pc.Name + "/" + m)
@@ -609,7 +609,7 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 				}
 				continue
 			}
-			if pc.Owner != "key:"+claims.ID {
+			if orgPC == nil && pc.Owner != "key:"+claims.ID {
 				continue
 			}
 		}
@@ -633,7 +633,14 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 		default:
 			allowed = claims.Scope.AllowsModel(a.Use, false)
 			if pr, _, ok := snap.Reg.Lookup(a.Use); ok && pr.Subscription != "" {
-				allowed = orgPC == nil && pr.Owner == "key:"+claims.ID && allowed
+				switch {
+				case orgPC == nil:
+					allowed = pr.Owner == "key:"+claims.ID && allowed
+				case pr.Owner == "":
+					// The organization's own channel follows the ordinary scope.
+				default:
+					allowed = false
+				}
 			}
 		}
 		if allowed {
