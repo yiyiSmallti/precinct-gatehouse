@@ -1158,6 +1158,9 @@ func (sc *StarterCache) Observe(tmpl *StarterTemplate) {
 		existing.Hits++
 		existing.LastSeen = now
 		existing.LastUsed = now
+		// Exact hits also change eviction order and expiry. Save them on the
+		// next normal flush without scheduling a redundant warm-up.
+		sc.dirty = true
 		if existing.ClientHint == "" && tmpl.ClientHint != "" {
 			existing.ClientHint = tmpl.ClientHint
 		}
@@ -1172,7 +1175,6 @@ func (sc *StarterCache) Observe(tmpl *StarterTemplate) {
 					existing.LastWarmed = time.Time{}
 					existing.NeedsWarm = true
 					existing.LastWarmAttempt = time.Time{}
-					sc.dirty = true
 					didShrink = true
 					sc.router.log.Info("starter LCP-shrunk", "provider", sc.router.name, "family", existing.Hash[:min(12, len(existing.Hash))], "client", existing.ClientHint, "est_tokens", existing.EstTokens, "hits", existing.Hits)
 					sc.dedupeLocked()
@@ -1184,7 +1186,6 @@ func (sc *StarterCache) Observe(tmpl *StarterTemplate) {
 			if existing.LastWarmed.IsZero() {
 				existing.NeedsWarm = true
 			}
-			sc.dirty = true
 			shouldTriggerWarm = true
 			sc.router.log.Info("starter auto-qualified", "provider", sc.router.name, "family", existing.Hash[:min(12, len(existing.Hash))], "client", existing.ClientHint, "est_tokens", existing.EstTokens, "tools", existing.ToolsCount, "hits", existing.Hits)
 		} else if didShrink && nowQualified {

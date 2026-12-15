@@ -141,8 +141,28 @@ routing_groups:
 	case <-time.After(4 * time.Second):
 		t.Fatal("two completed streams did not trigger warmup")
 	}
+	// Let the initial warm finish and publish its own snapshot. A later
+	// exact match must persist even if no further warm-up is necessary.
+	path := filepath.Join(g.Dir, "starters.json")
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		data, readErr := os.ReadFile(path)
+		var saved []struct {
+			Hits           int
+			LastWarmPrompt int `json:"last_warm_prompt"`
+		}
+		if readErr == nil && json.Unmarshal(data, &saved) == nil &&
+			len(saved) == 1 && saved[0].Hits == 2 && saved[0].LastWarmPrompt == 1024 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("missing snapshot of two successful streams after warm-up")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	call("success-3", 200)
 	g.Stop()
-	raw, err := os.ReadFile(filepath.Join(g.Dir, "starters.json"))
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,5 +170,5 @@ routing_groups:
 	if err := json.Unmarshal(raw, &entries); err != nil {
 		t.Fatal(err)
 	}
-	rep.Check("两个有效观察，取消和错误不计入", len(entries) == 1 && entries[0].Hits == 2 && len(warmed) == 0 && !bytes.Contains(raw, []byte(privateTail)), "entries=%v extra_warmups=%d", entries, len(warmed))
+	rep.Check("三次有效请求均已保存，取消和错误不计入，无重复预热", len(entries) == 1 && entries[0].Hits == 3 && len(warmed) == 0 && !bytes.Contains(raw, []byte(privateTail)), "entries=%v extra_warmups=%d", entries, len(warmed))
 }
