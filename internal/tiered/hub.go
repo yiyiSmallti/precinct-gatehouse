@@ -34,6 +34,37 @@ type RouteMeta struct {
 	mu      sync.RWMutex
 	backend string
 	reason  string
+	stream  bool
+	starter func()
+}
+
+// NewRouteMeta gives the SSE relay ownership of stream completion. Standalone
+// transports and buffered requests continue to observe at transport EOF.
+func NewRouteMeta(stream bool) *RouteMeta {
+	return &RouteMeta{stream: stream}
+}
+
+// A client may close after [DONE] before the upstream HTTP body reaches EOF.
+// Conversely, a stream with an error frame can reach EOF normally.
+func (m *RouteMeta) deferStreamStarter(r *Router, tmpl *StarterTemplate) bool {
+	if m == nil || !m.stream || r == nil || tmpl == nil {
+		return false
+	}
+	m.mu.Lock()
+	m.starter = func() { r.starters.Observe(tmpl) }
+	m.mu.Unlock()
+	return true
+}
+
+// ObserveStreamStarter records the prefix once, after a successful SSE relay.
+func (m *RouteMeta) ObserveStreamStarter() {
+	m.mu.Lock()
+	observe := m.starter
+	m.starter = nil
+	m.mu.Unlock()
+	if observe != nil {
+		observe()
+	}
 }
 
 func (m *RouteMeta) Set(backend, reason string) {
@@ -570,6 +601,9 @@ func (t *hubTransport) roundTripActive(req *http.Request, r *Router) (*http.Resp
 	}
 	exclude := make(map[string]bool)
 	routeMeta := routeMetaFromContext(req.Context())
+	if routeMeta.deferStreamStarter(r, starterTmpl) {
+		starterTmpl = nil
+	}
 	logger := t.hub.log
 	if r != nil {
 		logger = r.log
@@ -834,8 +868,12 @@ func (t *hubTransport) roundTripShadow(req *http.Request, r *Router) (*http.Resp
 
 	actualID := resp.Header.Get("X-Router-Backend")
 	actualReason := resp.Header.Get("X-Router-Reason")
+	routeMeta := routeMetaFromContext(req.Context())
+	if routeMeta.deferStreamStarter(r, starterTmpl) {
+		starterTmpl = nil
+	}
 	if actualID != "" {
-		routeMetaFromContext(req.Context()).Set(actualID, actualReason)
+		routeMeta.Set(actualID, actualReason)
 	}
 	if predID != "" {
 		resp.Header.Set("X-Router-Shadow-Backend", predID)

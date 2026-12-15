@@ -157,6 +157,7 @@ func normalizeOriginTarget(t string) string {
 type StarterCache struct {
 	router *Router
 
+	saveMu  sync.Mutex
 	mu      sync.RWMutex
 	cfg     StarterCacheConfig
 	entries map[string]*StarterEntry
@@ -1404,6 +1405,10 @@ func (sc *StarterCache) saveToPath(path string) {
 	if path == "" {
 		return
 	}
+	// A warm-up and shutdown can both persist the cache. Serialize the
+	// snapshot through rename so an older save cannot replace a newer one.
+	sc.saveMu.Lock()
+	defer sc.saveMu.Unlock()
 	sc.mu.Lock()
 	if !sc.dirty {
 		sc.mu.Unlock()
@@ -1421,6 +1426,14 @@ func (sc *StarterCache) saveToPath(path string) {
 	sc.dirty = false
 	sc.mu.Unlock()
 
+	saved := false
+	defer func() {
+		if !saved {
+			sc.mu.Lock()
+			sc.dirty = true
+			sc.mu.Unlock()
+		}
+	}()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		sc.router.log.Warn("starter mkdir failed", "provider", sc.router.name, "path", path, "err", err)
 		return
@@ -1430,14 +1443,26 @@ func (sc *StarterCache) saveToPath(path string) {
 		sc.router.log.Warn("starter marshal failed", "provider", sc.router.name, "err", err)
 		return
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		sc.router.log.Warn("starter temp write failed", "provider", sc.router.name, "path", tmp, "err", err)
+	// During a worker handoff the old and new processes can share a path.
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".starter-*.tmp")
+	if err != nil {
+		sc.router.log.Warn("starter temp creation failed", "provider", sc.router.name, "path", path, "err", err)
 		return
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		sc.router.log.Warn("starter rename failed", "provider", sc.router.name, "path", path, "err", err)
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(data)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
 	}
+	if err != nil {
+		sc.router.log.Warn("starter temp write failed", "provider", sc.router.name, "path", path, "err", err)
+		return
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		sc.router.log.Warn("starter rename failed", "provider", sc.router.name, "path", path, "err", err)
+		return
+	}
+	saved = true
 }
 
 func (sc *StarterCache) syncWarmLoop(parent context.Context, shouldRun bool) {

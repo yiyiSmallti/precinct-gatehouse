@@ -704,7 +704,7 @@ func (p *Pipeline) serve(ctx context.Context, st *reqState, r *http.Request, req
 			delete(out, "stream_options")
 		}
 		callStart := time.Now()
-		routeMeta := &tiered.RouteMeta{}
+		routeMeta := tiered.NewRouteMeta(upStream)
 		reqCtx := provider.WithCompressHeaders(
 			tiered.WithRouteMeta(
 				tiered.WithCallerScope(tiered.WithDataClass(ctx, dataClass), st.claims.ID+"\x00"+dataClass),
@@ -777,6 +777,9 @@ func (p *Pipeline) serve(ctx context.Context, st *reqState, r *http.Request, req
 			st.cachedTokens = usage.CachedTokens
 			p.meterRecord(st, ref, prov.Target, usage, prov.Cost(model, usage.PromptTokens, usage.CompletionTokens), status, time.Since(callStart))
 			return err
+		}
+		if upStream {
+			routeMeta.ObserveStreamStarter()
 		}
 		st.rec.Status = http.StatusOK
 		st.rec.PromptTokens, st.rec.CompletionTokens = usage.PromptTokens, usage.CompletionTokens
