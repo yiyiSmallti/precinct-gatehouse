@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Server is the stand-in's answers for one sign-in test. One server stands
@@ -27,6 +28,7 @@ type Server struct {
 	Subs     any              // the subscription list's data
 	Team     map[string]any   // querySubscribeDetail's data
 	Asks     []string         // the paths asked, in order
+	Auths    []string         // the Authorization header of each cli call, in order
 }
 
 // Start starts the stand-in; t.Cleanup closes it.
@@ -42,12 +44,20 @@ func (z *Server) Start(t *testing.T) *httptest.Server {
 		}
 		switch {
 		case r.URL.Path == "/api/v1/oauth/cli/init":
+			z.Auths = append(z.Auths, r.Header.Get("Authorization"))
 			if z.Init == nil {
-				http.Error(w, `{"code":500,"msg":"no init"}`, 500)
+				// The flow the client can open and poll, as ZCode gives it.
+				say(map[string]any{
+					"flow_id": "flow1", "poll_token": "pt1",
+					"authorize_url":     "https://zcode.z.ai/authorize?state=flow1",
+					"poll_interval_sec": 1,
+					"expires_at":        time.Now().Add(5 * time.Minute).Unix(),
+				})
 				return
 			}
 			say(z.Init)
 		case strings.HasPrefix(r.URL.Path, "/api/v1/oauth/cli/poll/"):
+			z.Auths = append(z.Auths, r.Header.Get("Authorization"))
 			if len(z.Polls) == 0 {
 				say(map[string]any{"status": "pending"})
 				return

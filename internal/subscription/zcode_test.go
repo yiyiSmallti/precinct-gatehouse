@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -12,18 +13,17 @@ import (
 	"github.com/yiyiSmallti/precinct-gatehouse/internal/subscription/zcodetest"
 )
 
-// zcodeFlowFor is a flow whose hosts are the stand-in's, asking fast.
+// zcodeFlowFor opens a flow through ZCodeStart against the stand-in, asking
+// fast, so the tests exercise the real start and poll together.
 func zcodeFlowFor(t *testing.T, srv *httptest.Server, login string) *ZCodeFlow {
 	t.Helper()
-	l, ok := ZCodeLoginOf(login)
-	if !ok {
-		t.Fatalf("no login %q", login)
+	f, err := ZCodeStart(context.Background(), srv.Client(), login)
+	if err != nil {
+		t.Fatalf("start %s: %v", login, err)
 	}
-	return &ZCodeFlow{
-		login: l, flowID: "flow1", pollAuth: "Bearer test", device: "dev1", version: "4.2.0",
-		client: srv.Client(), site: srv.URL,
-		URL: srv.URL + "/authorize", interval: time.Millisecond, deadline: time.Now().Add(5 * time.Second),
-	}
+	f.interval = time.Millisecond
+	f.deadline = time.Now().Add(5 * time.Second)
+	return f
 }
 
 // pointStandInAt points ZCode's and BigModel's roots at srv for the test.
@@ -210,6 +210,10 @@ func TestZCodeEnvelopeCode(t *testing.T) {
 	// A refused ask under an HTTP 200, as BigModel's routes say it.
 	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/oauth/cli/init" {
+			w.Write([]byte(`{"code":200,"data":{"flow_id":"flow1","authorize_url":"https://zcode.z.ai/authorize","poll_interval_sec":1,"expires_at":` + strconv.FormatInt(time.Now().Add(time.Minute).Unix(), 10) + `}}`))
+			return
+		}
 		w.Write([]byte(`{"code":1005,"msg":"exceed quota limit"}`))
 	}))
 	defer srv2.Close()
@@ -258,5 +262,24 @@ func TestZCodePollShapeStops(t *testing.T) {
 	}
 	if time.Since(start) > 5*time.Second {
 		t.Fatalf("the shape error waited %v", time.Since(start))
+	}
+}
+
+// The poll presents the same Bearer the init made: ZCode returns it as
+// poll_token, which is the token the init sent (without the Bearer prefix).
+func TestZCodePollCarriesInitBearer(t *testing.T) {
+	z := &zcodetest.Server{}
+	srv := z.Start(t)
+	pointStandInAt(t, srv)
+	f := zcodeFlowFor(t, srv, "zai_cn")
+	f.deadline = time.Now().Add(40 * time.Millisecond)
+	if _, err := f.Poll(context.Background()); err == nil {
+		t.Fatal("an unauthorized flow must not finish")
+	}
+	if len(z.Auths) < 2 {
+		t.Fatalf("asked %d cli calls, want init and poll", len(z.Auths))
+	}
+	if z.Auths[0] == "" || z.Auths[1] != z.Auths[0] {
+		t.Fatalf("poll Bearer %q differs from init's %q", z.Auths[1], z.Auths[0])
 	}
 }
