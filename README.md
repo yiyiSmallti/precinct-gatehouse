@@ -26,7 +26,7 @@
 | 使用模式 | 适用场景 | 说明 |
 | --- | --- | --- |
 | **`personal`（单用户本机网关）** | 个人开发者本机运行 | 为任意 OpenAI / Anthropic / Responses 兼容客户端提供路由、脱敏、多 Key 限额与用量统计 |
-| **`org`（组织多租户服务）** | 组织内部统一模型出口 | 配合策略与令牌插件，实施部门预算、数据分级硬约束、脱敏与集中审计 |
+| **`org`（组织多租户服务）** | 组织内部统一模型出口 | 配合策略与令牌插件，实施允许的路由组、数据分级硬约束、脱敏与集中审计（预算限额取决于策略插件，接 Cloister 时首期不限额，见 [org 模式](#org-模式)） |
 
 ### 核心能力
 
@@ -230,18 +230,64 @@ redaction:
 
 ## `org` 模式
 
-`mode: org` 时令牌交给 `auth_policy` 插件解析（租户、用户、部门、数据分级、允许的路由组、预算），插件不可用时对所有请求返回 `503`。插件进程崩溃后由 supervisor 按 1 s 起、上限 30 s 的指数退避自动重启，窗口内仍返回 `503`；各插件状态与重启次数见 `/healthz` 的 `plugins`。最小配置示例：
+`mode: org` 时令牌交给 `auth_policy` 插件解析（租户、用户、部门、数据分级、允许的路由组、预算），插件不可用时对所有请求返回 `503`。插件进程崩溃后由 supervisor 按 1 s 起、上限 30 s 的指数退避自动重启，窗口内仍返回 `503`；各插件状态与重启次数见 `/healthz` 的 `plugins`。
+
+### 接 Cloister（`gatehouse-cloister` 插件）
+
+插件的下载、校验、参数与行为以 [插件 README](https://github.com/yiyiSmallti/precinct-dovetail/blob/main/plugins/gatehouse/cloister/README.md) 为准，下面是能直接跑起来的最小配置：
 
 ```yaml
 mode: org
+org:
+  policy_timeout: 6s              # 默认 3s；要大于插件的 --timeout（默认 5s）
+  # policy_cache: 5s              # 解析结果最多复用多久（默认 5s），也是吊销令牌后还能用的最长时间
 plugins:
   - name: cloister
     kind: auth_policy
-    path: /opt/gatehouse/plugins/gatehouse-cloister
+    path: /opt/gatehouse/plugins/gatehouse-cloister/bin/gatehouse-cloister
+    args: [--url, https://cloister.example.com]   # Cloister 地址，不带 /v1
   - name: cloister-audit          # 可选：审计记录同时送往组织平台
     kind: audit_sink
-    path: /opt/gatehouse/plugins/gatehouse-cloister
+    path: /opt/gatehouse/plugins/gatehouse-cloister/bin/gatehouse-cloister
+    args: [--url, https://cloister.example.com]
+
+providers:
+  - name: local
+    base_url: http://127.0.0.1:8080/v1
+    target: local
+    models: [qwen3]
+  - name: cloud
+    base_url: https://api.example.com/v1
+    key_ref: env:CLOUD_API_KEY
+    target: external
+    models: [strong-model]
+
+default_group: local-daily        # 客户端请求 model: auto 时用这个组，必须在每个成员的 allowed_groups 里
+routing_groups:                   # 组名要和 Cloister 策略里的组名一模一样
+  local-daily:
+    type: order
+    members: [local/qwen3]
+  local-general:
+    type: order
+    members: [local/qwen3]
+  external-strong:
+    type: order
+    members: [cloud/strong-model]
 ```
+
+几点必须做到，否则请求会一直失败：
+
+1. **服务密钥**：插件调用 Cloister `/v1/gateway/*` 用的服务密钥从 Gatehouse 进程的环境变量 `GATEHOUSE_CLOISTER_SECRET` 读取（插件继承网关的环境变量），也可以在 `args` 里用 `--secret-file <文件>` 指定文件；不要把密钥直接写进 `args`。
+2. **路径和 `--url`**：`path` 指向插件可执行文件本身（`.../bin/gatehouse-cloister`）。缺 `--url` 或缺服务密钥时插件启动即退出，网关反复重启它，所有请求都是 `503 policy_unavailable`，`/healthz` 的 `plugins[].restarts` 会一直增长。
+3. **路由组名两边一致**：Cloister 策略的 `rules.models.allowed_groups` 写的是 Gatehouse 的路由组名。Cloister 示例策略用的是 `local-daily`、`local-general`、`external-strong`；Gatehouse 的 `routing_groups` 要有同名的组。不对齐时请求会被拒：请求的组只在一边有，都返回 `403 model_not_allowed`；策略允许、但网关里没有的组不提供任何模型。另外，Cloister 会按数据分级收窄允许的组（示例策略里 `confidential` 只保留 `local-*`），所以机密工作区只能用 `local-` 开头的组。
+4. **`model: auto` 与 `default_group`**：客户端请求 `auto`（或不填模型）时，Gatehouse 用 `default_group` 当作请求的组再做策略检查；这个组不在该成员的 `allowed_groups` 里时，**每个** `auto` 请求都会 `403 model_not_allowed`。没配 `default_group` 时 `auto` 也会被拒。因此 `default_group` 要选一个所有成员、所有数据分级都允许的组（按 Cloister 示例策略，就是某个 `local-` 组，例如 `local-daily`）。
+
+### 首期接 Cloister 时的限制
+
+- **不限额**：Gatehouse 会在策略返回预算且余额为 `0` 时拒绝请求，但预算扣减由策略端负责（见 [SPEC 3.6.1](docs/SPEC.md#361-org-模式约束)）。Cloister 首期的策略里没有模型 token 预算，解析结果也不返回预算，所以接 Cloister 时不按用户或部门限额，用量只通过审计上报。
+- **脱敏按网关本机配置**：`org` 模式下脱敏仍按本机 `redaction` 配置执行；Cloister 策略下发的 `redaction` 段和 `byo_api` 暂不生效（见 [SPEC 3.7](docs/SPEC.md#37-实现与本-spec-的差异)）。要改脱敏规则，改网关自己的配置。
+
+### 自己写策略插件
 
 插件使用同仓库 `plugin` 包开发：`plugin.Serve(plugin.Set{AuthPolicy: impl})`。五类扩展点与宿主行为详见 [SPEC 3.6](docs/SPEC.md#36-插件接口-v1)。
 
